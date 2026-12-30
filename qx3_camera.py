@@ -30,7 +30,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 
 WIDTH, HEIGHT = 352, 288
@@ -54,7 +54,7 @@ RED = "#ff666e"
 SAVE_NOTICE_SECONDS = 3
 RESIZE_SETTLE_SECONDS = 0.12
 PROGRAM_NAME = "Микроскоп QX3"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 REPOSITORY_NAME = "qx3-microscope"
 REPOSITORY = "ToxaSM/qx3-microscope"
 PROJECT_URL = f"https://github.com/{REPOSITORY}"
@@ -66,6 +66,7 @@ LOGGER = logging.getLogger("qx3")
 LOG_FILENAME = "qx3.log"
 LOG_BACKUPS = 2
 MAX_UPDATE_BYTES = 100 * 1024 ** 2
+MOTION_MASK = tuple(min(255, max(0, (value - 6) * 255 // 22)) for value in range(256))
 
 WINDOWS_UPDATE = r"""
 $ErrorActionPreference = 'Stop'
@@ -123,6 +124,13 @@ def brightness_lut(level):
 def frame_image(pixels, brightness):
     frame = Image.frombytes("RGB", (WIDTH, HEIGHT), pixels)
     return frame if brightness == DEFAULT_BRIGHTNESS else frame.point(brightness_lut(brightness))
+
+
+def denoise_frame(current, previous):
+    # Keep moving edges sharp and average quieter areas over consecutive frames.
+    motion = ImageChops.difference(current, previous).convert("L").filter(ImageFilter.MaxFilter(3))
+    smoothed = Image.blend(current, previous, 0.65)
+    return Image.composite(current, smoothed, motion.point(MOTION_MASK))
 
 
 def riff_chunk(kind, data):
@@ -515,6 +523,11 @@ def action_icon(root, action, color, size=30, lit=False):
         draw.ellipse((25, 25, 103, 103), fill=color)
     elif action == "stop":
         draw.rounded_rectangle((24, 24, 104, 104), radius=13, fill=color)
+    elif action == "denoise":
+        draw.polygon(((51, 15), (60, 42), (88, 52), (60, 62),
+                      (51, 90), (42, 62), (15, 52), (42, 42)), fill=color)
+        draw.polygon(((99, 72), (105, 88), (121, 94), (105, 100),
+                      (99, 116), (93, 100), (77, 94), (93, 88)), fill=color)
     elif action == "folder":
         draw.line(((15, 98), (15, 34), (47, 34), (57, 48), (108, 48), (108, 58)),
                   fill=color, width=8, joint="curve")
@@ -549,9 +562,58 @@ def action_icon(root, action, color, size=30, lit=False):
     return smoothed_photo(root, image, size)
 
 
+class HoverHint:
+    def __init__(self, root):
+        self.root = root
+        self.target = None
+        self.timer = None
+        self.label = None
+
+    def bind(self, button, text):
+        button.bind("<Enter>", lambda _event: self.show_after_delay(button, text), add="+")
+        for sequence in ("<Leave>", "<ButtonPress>", "<Unmap>", "<Destroy>"):
+            button.bind(sequence, lambda _event: self.hide(button), add="+")
+
+    def show_after_delay(self, target, text, bounds=None):
+        self.hide()
+        self.target = target
+        self.timer = self.root.after(450, self.show, target, text, bounds)
+
+    def show(self, target, text, bounds):
+        self.timer = None
+        if not target.winfo_exists() or not target.winfo_viewable():
+            return
+        window = target.winfo_toplevel()
+        self.label = tk.Label(window, text=text, padx=8, pady=4, background=FRAME_BLUE,
+                              foreground=WHITE, highlightbackground="#3874b5", highlightthickness=1,
+                              font=("DejaVu Sans", 9))
+        left, top, right, bottom = bounds or (0, 0, target.winfo_width(), target.winfo_height())
+        left += target.winfo_rootx() - window.winfo_rootx()
+        right += target.winfo_rootx() - window.winfo_rootx()
+        top += target.winfo_rooty() - window.winfo_rooty()
+        bottom += target.winfo_rooty() - window.winfo_rooty()
+        width, height = self.label.winfo_reqwidth(), self.label.winfo_reqheight()
+        x = max(4, min((left + right - width) // 2, window.winfo_width() - width - 4))
+        y = bottom + 5 if bottom + height + 5 <= window.winfo_height() else max(4, top - height - 5)
+        self.label.place(x=x, y=y)
+        self.label.lift()
+
+    def hide(self, target=None):
+        if target is not None and target is not self.target:
+            return
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        if self.label is not None:
+            self.label.destroy()
+            self.label = None
+        self.target = None
+
+
 class Microscope:
     def __init__(self, root, logging_error=""):
         self.root = root
+        self.hover_hint = HoverHint(root)
         self.settings_file = settings_path()
         self.settings = read_settings(self.settings_file)
         self.normal_geometry = self.settings["geometry"]
@@ -581,7 +643,10 @@ class Microscope:
         self.picture_folder = picture_folder() / "Микроскоп QX3"
         self.frames = deque(maxlen=1)
         self.display_photo = tk.PhotoImage(master=root)
+        self.last_raw_frame = None
         self.last_frame = None
+        self.denoise_enabled = tk.BooleanVar(root)
+        self.denoise_history = None
         self.preview_needs_update = False
         self.preview_size = (0, 0)
         self.resize_deadline = 0
@@ -632,8 +697,10 @@ class Microscope:
         tk.Label(header, text="Микроскоп", background=FRAME_BLUE, foreground=WHITE,
                  font=("DejaVu Sans", 15, "bold")).pack(side="left")
         self.gear_icon = action_icon(root, "gear", "#d0efff", size=22)
-        ttk.Button(status_row, text="Настройки", image=self.gear_icon, command=self.open_settings,
-                   style="Gear.TButton").pack(side="right", fill="y")
+        settings_button = ttk.Button(status_row, text="Настройки", image=self.gear_icon,
+                                     command=self.open_settings, style="Gear.TButton")
+        settings_button.pack(side="right", fill="y")
+        self.hover_hint.bind(settings_button, "Настройки")
         self.connection_label = tk.Label(
             header, background=FRAME_BLUE, foreground=MUTED_BLUE, font=("DejaVu Sans", 10),
         )
@@ -642,6 +709,7 @@ class Microscope:
             header, text="Подключить микроскоп", image=self.retry_icon, command=self.connect,
             style="Retry.TButton",
         )
+        self.hover_hint.bind(self.connect_button, "Подключить микроскоп")
         self.connection_label.pack(side="right")
         self.show_connection(False)
 
@@ -663,8 +731,8 @@ class Microscope:
         self.preview.bind("<Map>", self.invalidate_preview)
 
         self.lamp_icons = tuple(
-            (action_icon(root, direction, "#d0efff"),
-             action_icon(root, direction, "#e5ffbd", lit=True))
+            (action_icon(root, direction, "#d0efff", size=26),
+             action_icon(root, direction, "#e5ffbd", size=26, lit=True))
             for direction in ("upper", "lower")
         )
         self.capture_icon = action_icon(root, "camera", "#122e19", size=24)
@@ -679,6 +747,17 @@ class Microscope:
         self.fit_background = self.preview.create_image(0, 0, tags="fit")
         self.fit_icon = self.preview.create_image(0, 0, image=self.fit_symbol, tags="fit")
         brightness_panel = ttk.Frame(self.preview, style="Brightness.TFrame", padding=(3, 5))
+        self.denoise_icons = (
+            action_icon(root, "denoise", "#d0efff", size=20),
+            action_icon(root, "denoise", "#e5ffbd", size=20),
+        )
+        self.denoise_button = ttk.Checkbutton(
+            brightness_panel, text="Шумоподавление", compound="image",
+            image=(self.denoise_icons[0], "selected", self.denoise_icons[1]), variable=self.denoise_enabled,
+            command=self.toggle_denoise, style="Denoise.TCheckbutton",
+        )
+        self.denoise_button.pack(pady=(0, 4))
+        self.hover_hint.bind(self.denoise_button, "Шумоподавление")
         ttk.Label(brightness_panel, text="Яркость\nкадра", justify="center",
                   style="Brightness.TLabel").pack()
         self.brightness_reset_icon = action_icon(root, "refresh", "#d0efff", size=18)
@@ -687,6 +766,7 @@ class Microscope:
             command=lambda: self.brightness_slider.set(DEFAULT_BRIGHTNESS),
         )
         self.brightness_reset.pack(side="bottom")
+        self.hover_hint.bind(self.brightness_reset, "Сбросить яркость до 50%")
         ttk.Label(brightness_panel, textvariable=self.brightness_text,
                   style="Brightness.TLabel").pack(side="bottom", pady=(0, 4))
         self.brightness_slider = ttk.Scale(
@@ -724,16 +804,17 @@ class Microscope:
         self.stop_icon = action_icon(root, "stop", RED, size=20)
         self.folder_icon = action_icon(root, "folder", "#d0efff", size=22)
         self.save_button = ttk.Button(
-            media, text="Сделать снимок", image=self.capture_icon, compound="left",
+            media, text="Снимок", image=self.capture_icon, compound="left",
             command=self.save, style="Capture.TButton", width=0,
         )
         self.record_button = ttk.Button(
-            media, text="Записать видео", image=self.record_icon, compound="left",
+            media, text="Видео", image=self.record_icon, compound="left",
             command=self.toggle_recording, style="Media.TButton", width=0,
         )
         folder_button = ttk.Button(
             media, image=self.folder_icon, command=self.open_picture_folder, style="Media.TButton", width=0,
         )
+        self.hover_hint.bind(folder_button, "Открыть папку со снимками и видео")
         for column, button, weight in ((0, self.save_button, 4), (2, self.record_button, 4), (4, folder_button, 2)):
             media.columnconfigure(column, weight=weight, uniform="media")
             button.grid(row=0, column=column, sticky="nsew")
@@ -784,8 +865,10 @@ class Microscope:
                         lightcolor=GREEN, darkcolor=GREEN)
         self.button_tiles = []
         for name, font_size, padding, foreground, matte, colors in (
-            ("Lamp.TCheckbutton", 10, (9, 10), WHITE, NAVY,
+            ("Lamp.TCheckbutton", 10, (9, 7), WHITE, NAVY,
              ("#174586", "#2159a5", "#237962", "#12294f")),
+            ("Denoise.TCheckbutton", 9, (4, 2), WHITE, VIEW_DARK,
+             ("#193c70", "#2159a5", "#237962", "#12294f")),
             ("Capture.TButton", 10, (6, 8), "#122e19", NAVY,
              (GREEN, "#b7f46c", "#8dcc38", "#446336")),
             ("Media.TButton", 10, (8, 5), WHITE, NAVY,
@@ -805,7 +888,9 @@ class Microscope:
         ):
             # ttk tiles the centre and edges instead of scaling them. A wide source tile
             # avoids thousands of small GDI draws when the window is resized on Windows.
-            tile_size = 28 if name in ("Gear.TButton", "Retry.TButton", "Reset.TButton") else (512, 96)
+            tile_size = 28 if name in (
+                "Gear.TButton", "Retry.TButton", "Denoise.TCheckbutton", "Reset.TButton",
+            ) else (512, 96)
             base, hover, pressed, disabled = [
                 rounded_image(self.root, color, size=tile_size, matte=matte) for color in colors
             ]
@@ -1162,7 +1247,9 @@ class Microscope:
         self.connect_button.pack_forget()
         self.connection_label.configure(text="Подключение…")
         self.status.set("")
+        self.last_raw_frame = None
         self.last_frame = None
+        self.denoise_history = None
         self.rendered_frame = None
         self.preview.itemconfigure(self.preview_image, image="")
         self.save_button.state(["disabled"])
@@ -1200,6 +1287,7 @@ class Microscope:
                 return
             if event == "lights":
                 self.lamp_state = value
+                self.denoise_history = None
                 LOGGER.info("Lights: lower=%s upper=%s", *self.lamp_state)
                 self.status.set("")
                 for button in self.lamp_buttons:
@@ -1320,6 +1408,25 @@ class Microscope:
     def invalidate_preview(self, _event=None):
         self.preview_needs_update = True
 
+    def toggle_denoise(self):
+        self.denoise_history = None
+        if self.last_raw_frame is not None:
+            self.accept_frame(self.last_raw_frame)
+        LOGGER.info("Noise reduction: %s", self.denoise_enabled.get())
+
+    def accept_frame(self, pixels):
+        self.last_raw_frame = pixels
+        self.last_frame = pixels
+        if self.denoise_enabled.get():
+            current = Image.frombytes("RGB", (WIDTH, HEIGHT), pixels)
+            if self.denoise_history is not None:
+                current = denoise_frame(current, self.denoise_history)
+                self.last_frame = current.tobytes()
+            self.denoise_history = current
+        if self.recording is not None and not self.recording.stopped.is_set():
+            self.recording.frame = (self.last_frame, self.brightness)
+        self.invalidate_preview()
+
     def resize_preview(self, event):
         size = (event.width, event.height)
         if size == self.preview_size:
@@ -1335,12 +1442,18 @@ class Microscope:
         overlay_top = 55
         self.preview.coords(self.brightness_overlay, controls_x, overlay_top)
         self.preview.itemconfigure(self.brightness_overlay, height=max(1, event.height - overlay_top - 8))
+        self.hover_hint.hide()
         self.invalidate_preview()
 
     def highlight_fit(self, highlighted):
         self.fit_highlight = highlighted
         self.preview.configure(cursor="hand2" if highlighted else "")
         self.refresh_fit()
+        if highlighted:
+            text = "Вернуть исходный масштаб" if self.fit_window.get() else "Подогнать под размер окна"
+            self.hover_hint.show_after_delay(self.preview, text, self.preview.bbox("fit"))
+        else:
+            self.hover_hint.hide(self.preview)
 
     def refresh_fit(self, _event=None):
         highlighted = self.fit_highlight or self.root.focus_get() == self.preview
@@ -1348,6 +1461,7 @@ class Microscope:
                                    image=self.fit_tiles[self.fit_window.get(), highlighted])
 
     def toggle_fit(self, _event=None):
+        self.hover_hint.hide(self.preview)
         self.preview.focus_set()
         self.fit_window.set(not self.fit_window.get())
         self.refresh_fit()
@@ -1402,10 +1516,7 @@ class Microscope:
             error = self.capture_errors.read(4096).decode(errors="replace").strip()
             self.capture_failed(error)
         if (self.process is not None or self.windows_capture is not None) and self.frames:
-            self.last_frame = self.frames.pop()
-            if self.recording is not None and not self.recording.stopped.is_set():
-                self.recording.frame = (self.last_frame, self.brightness)
-            self.invalidate_preview()
+            self.accept_frame(self.frames.pop())
             if self.save_button.instate(["disabled"]):
                 self.save_button.state(["!disabled"])
                 if self.recording is None and not self.update_installing:
@@ -1426,7 +1537,9 @@ class Microscope:
             error = "Микроскоп занят. Закройте другую программу, использующую его, и повторите подключение."
         elif "No such device" in error:
             error = "Микроскоп отключился. Проверьте USB и нажмите значок подключения."
+        self.last_raw_frame = None
         self.last_frame = None
+        self.denoise_history = None
         self.preview.itemconfigure(self.preview_image, image="")
         self.show_disconnected(error or "Видеопоток остановлен. Проверьте подключение микроскопа.")
         self.save_button.state(["disabled"])
@@ -1453,6 +1566,7 @@ class Microscope:
             self.status.set(f"Подсветка: {error}")
         else:
             self.lamp_state = requested
+            self.denoise_history = None
             self.status.set("")
             LOGGER.info("Lights: lower=%s upper=%s", *requested)
 
@@ -1521,7 +1635,7 @@ class Microscope:
             return
         self.recording = None
         self.recording_from_shutter = False
-        self.record_button.configure(text="Записать видео", image=self.record_icon)
+        self.record_button.configure(text="Видео", image=self.record_icon)
         self.record_button.state(["!disabled" if self.last_frame is not None else "disabled"])
         success, error, limited = recording.result
         if not success:
@@ -1594,6 +1708,7 @@ class Microscope:
                           activebackground="#2159a5", activeforeground=WHITE,
                           font=("DejaVu Sans", 13, "bold"), padx=7)
         close.pack(side="right")
+        self.hover_hint.bind(close, "Закрыть уведомление")
         popup_width = min(390, self.root.winfo_width() - 24)
         tk.Label(popup, text=str(destination), justify="left", anchor="w",
                  wraplength=popup_width - 30, foreground=WHITE, background=FRAME_BLUE,

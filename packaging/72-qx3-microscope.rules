@@ -1,0 +1,1 @@
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="0813", ATTRS{idProduct}=="0001", TAG+="uaccess"

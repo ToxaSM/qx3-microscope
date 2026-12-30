@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Микроскоп QX3
+Comment=Просмотр, подсветка и снимки с USB-микроскопа QX3
+Exec=qx3-camera
+Icon=qx3-microscope
+Terminal=false
+StartupNotify=false
+StartupWMClass=Qx3camera
+Categories=Education;

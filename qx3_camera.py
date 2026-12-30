@@ -54,7 +54,7 @@ RED = "#ff666e"
 SAVE_NOTICE_SECONDS = 3
 RESIZE_SETTLE_SECONDS = 0.12
 PROGRAM_NAME = "Микроскоп QX3"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 REPOSITORY_NAME = "qx3-microscope"
 REPOSITORY = "ToxaSM/qx3-microscope"
 PROJECT_URL = f"https://github.com/{REPOSITORY}"
@@ -667,7 +667,7 @@ class Microscope:
              action_icon(root, direction, "#e5ffbd", lit=True))
             for direction in ("upper", "lower")
         )
-        self.capture_icon = action_icon(root, "camera", "#122e19", size=34)
+        self.capture_icon = action_icon(root, "camera", "#122e19", size=24)
         self.fit_symbol = action_icon(root, "fit", "#d0efff", size=20)
         self.fit_highlight = False
         self.fit_tiles = {
@@ -681,15 +681,21 @@ class Microscope:
         brightness_panel = ttk.Frame(self.preview, style="Brightness.TFrame", padding=(3, 5))
         ttk.Label(brightness_panel, text="Яркость\nкадра", justify="center",
                   style="Brightness.TLabel").pack()
+        self.brightness_reset_icon = action_icon(root, "refresh", "#d0efff", size=18)
+        self.brightness_reset = ttk.Button(
+            brightness_panel, image=self.brightness_reset_icon, style="Reset.TButton", width=0,
+            command=lambda: self.brightness_slider.set(DEFAULT_BRIGHTNESS),
+        )
+        self.brightness_reset.pack(side="bottom")
+        ttk.Label(brightness_panel, textvariable=self.brightness_text,
+                  style="Brightness.TLabel").pack(side="bottom", pady=(0, 4))
         self.brightness_slider = ttk.Scale(
-            brightness_panel, from_=100, to=0, orient="vertical", length=90,
+            brightness_panel, from_=100, to=0, orient="vertical", length=24,
             variable=self.brightness_value, style="Brightness.Vertical.TScale",
             command=self.brightness_changed,
         )
-        self.brightness_slider.pack(pady=4)
-        self.brightness_slider.state(["disabled"])
-        ttk.Label(brightness_panel, textvariable=self.brightness_text,
-                  style="Brightness.TLabel").pack()
+        self.brightness_slider.pack(fill="y", expand=True, pady=4)
+        self.set_brightness_controls(False)
         self.brightness_overlay = self.preview.create_window(0, 0, window=brightness_panel, anchor="n")
         self.preview.tag_bind("fit", "<Enter>", lambda _event: self.highlight_fit(True))
         self.preview.tag_bind("fit", "<Leave>", lambda _event: self.highlight_fit(False))
@@ -712,23 +718,27 @@ class Microscope:
         for index, button in enumerate(self.lamp_buttons):
             controls.columnconfigure(index, weight=1, uniform="lamps")
             button.grid(row=0, column=index, sticky="ew", padx=(0, 4) if index == 0 else (4, 0))
-        self.save_button = ttk.Button(
-            panel, text="Сделать снимок", image=self.capture_icon, compound="left",
-            command=self.save, style="Capture.TButton",
-        )
-        self.save_button.pack(fill="x")
         media = ttk.Frame(panel, style="QX3.TFrame")
-        media.pack(fill="x", pady=(6, 0))
+        media.pack(fill="x")
         self.record_icon = action_icon(root, "record", RED, size=20)
         self.stop_icon = action_icon(root, "stop", RED, size=20)
         self.folder_icon = action_icon(root, "folder", "#d0efff", size=22)
+        self.save_button = ttk.Button(
+            media, text="Сделать снимок", image=self.capture_icon, compound="left",
+            command=self.save, style="Capture.TButton", width=0,
+        )
         self.record_button = ttk.Button(
             media, text="Записать видео", image=self.record_icon, compound="left",
-            command=self.toggle_recording, style="Media.TButton",
+            command=self.toggle_recording, style="Media.TButton", width=0,
         )
-        self.record_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        ttk.Button(media, text="Папка", image=self.folder_icon, compound="left",
-                   command=self.open_picture_folder, style="Media.TButton").pack(side="right")
+        folder_button = ttk.Button(
+            media, image=self.folder_icon, command=self.open_picture_folder, style="Media.TButton", width=0,
+        )
+        for column, button, weight in ((0, self.save_button, 4), (2, self.record_button, 4), (4, folder_button, 2)):
+            media.columnconfigure(column, weight=weight, uniform="media")
+            button.grid(row=0, column=column, sticky="nsew")
+        media.columnconfigure(1, minsize=6)
+        media.columnconfigure(3, minsize=6)
         self.messages = ttk.Frame(panel, style="QX3.TFrame")
         for row, message in enumerate((self.status, self.shutter_status, self.capture_error, self.video_error)):
             label = ttk.Label(self.messages, textvariable=message, wraplength=430, justify="left",
@@ -776,7 +786,7 @@ class Microscope:
         for name, font_size, padding, foreground, matte, colors in (
             ("Lamp.TCheckbutton", 10, (9, 10), WHITE, NAVY,
              ("#174586", "#2159a5", "#237962", "#12294f")),
-            ("Capture.TButton", 14, (10, 12), "#122e19", NAVY,
+            ("Capture.TButton", 10, (6, 8), "#122e19", NAVY,
              (GREEN, "#b7f46c", "#8dcc38", "#446336")),
             ("Media.TButton", 10, (8, 5), WHITE, NAVY,
              ("#174586", "#2159a5", "#1a5097", "#12294f")),
@@ -784,6 +794,8 @@ class Microscope:
              ("#1a427e", "#2159a5", "#2159a5", "#12294f")),
             ("Retry.TButton", 10, (4, 2), WHITE, FRAME_BLUE,
              ("#1a427e", "#2159a5", "#2159a5", "#12294f")),
+            ("Reset.TButton", 10, (2, 2), WHITE, VIEW_DARK,
+             ("#193c70", "#2159a5", "#237962", "#12294f")),
             ("SettingsAction.TButton", 10, (8, 7), WHITE, SETTINGS_PANEL,
              ("#174586", "#2159a5", "#1a5097", "#12294f")),
             ("SettingsToggle.TCheckbutton", 10, (10, 7), WHITE, SETTINGS_PANEL,
@@ -793,7 +805,7 @@ class Microscope:
         ):
             # ttk tiles the centre and edges instead of scaling them. A wide source tile
             # avoids thousands of small GDI draws when the window is resized on Windows.
-            tile_size = (512, 96) if name not in ("Gear.TButton", "Retry.TButton") else 28
+            tile_size = 28 if name in ("Gear.TButton", "Retry.TButton", "Reset.TButton") else (512, 96)
             base, hover, pressed, disabled = [
                 rounded_image(self.root, color, size=tile_size, matte=matte) for color in colors
             ]
@@ -1157,7 +1169,7 @@ class Microscope:
         self.record_button.state(["disabled"])
         for button in self.lamp_buttons:
             button.state(["disabled"])
-        self.brightness_slider.state(["disabled"])
+        self.set_brightness_controls(False)
         if WINDOWS:
             self.connect_windows()
         else:
@@ -1320,7 +1332,9 @@ class Microscope:
         controls_x = event.width - max(27, (brightness_width + 1) // 2 + 3)
         self.preview.coords(self.fit_background, controls_x, 27)
         self.preview.coords(self.fit_icon, controls_x, 27)
-        self.preview.coords(self.brightness_overlay, controls_x, 55)
+        overlay_top = 55
+        self.preview.coords(self.brightness_overlay, controls_x, overlay_top)
+        self.preview.itemconfigure(self.brightness_overlay, height=max(1, event.height - overlay_top - 8))
         self.invalidate_preview()
 
     def highlight_fit(self, highlighted):
@@ -1398,7 +1412,7 @@ class Microscope:
                     self.record_button.state(["!disabled"])
                 for button in self.lamp_buttons:
                     button.state(["!disabled"])
-                self.brightness_slider.state(["!disabled"])
+                self.set_brightness_controls(True)
                 self.show_connection(True)
                 self.status.set("")
                 LOGGER.info("Received first camera frame")
@@ -1420,7 +1434,7 @@ class Microscope:
         for button, lamp, enabled in zip(self.lamp_buttons[::-1], self.lamps, self.lamp_state):
             button.state(["disabled"])
             lamp.set(enabled)
-        self.brightness_slider.state(["disabled"])
+        self.set_brightness_controls(False)
 
     def set_lamps(self):
         requested = tuple(lamp.get() for lamp in self.lamps)
@@ -1441,6 +1455,11 @@ class Microscope:
             self.lamp_state = requested
             self.status.set("")
             LOGGER.info("Lights: lower=%s upper=%s", *requested)
+
+    def set_brightness_controls(self, available):
+        state = "disabled" if not available else "!disabled"
+        self.brightness_slider.state([state])
+        self.brightness_reset.state([state])
 
     def brightness_changed(self, value):
         if self.brightness_slider.instate(["disabled"]):
@@ -1473,7 +1492,7 @@ class Microscope:
         self.video_error.set("")
         self.recording = VideoRecording(path, (self.last_frame, self.brightness))
         self.recording_from_shutter = from_shutter
-        self.record_button.configure(text="Остановить · 0:00", image=self.stop_icon)
+        self.record_button.configure(text="Стоп · 0:00", image=self.stop_icon)
         LOGGER.info("Started AVI recording by %s", "shutter" if from_shutter else "interface")
 
     def toggle_recording(self):
@@ -1486,7 +1505,7 @@ class Microscope:
         if self.recording is not None:
             self.recording.stopped.set()
             self.recording_from_shutter = False
-            self.record_button.configure(text="Сохраняем видео…")
+            self.record_button.configure(text="Сохранение…")
             self.record_button.state(["disabled"])
 
     def update_recording(self, notify=True):
@@ -1496,7 +1515,7 @@ class Microscope:
         if recording.result is None:
             if not recording.stopped.is_set():
                 minutes, seconds = divmod(int(time.monotonic() - recording.started), 60)
-                label = f"Остановить · {minutes}:{seconds:02d}"
+                label = f"Стоп · {minutes}:{seconds:02d}"
                 if self.record_button.cget("text") != label:
                     self.record_button.configure(text=label)
             return

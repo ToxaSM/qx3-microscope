@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Live preview, lamp controls, and PNG capture for the Intel Play QX3."""
 
+import hashlib
 import io
 import json
 import logging
@@ -18,22 +19,27 @@ import time
 import tkinter as tk
 import webbrowser
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tkinter import filedialog, ttk
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from PIL import Image, ImageDraw
 
 
 WIDTH, HEIGHT = 352, 288
 FRAME_BYTES = WIDTH * HEIGHT * 3
+VIDEO_FPS = 12
+VIDEO_LIMIT = 1024 ** 3
+SHUTTER_HOLD_MS = 600
 PPM_HEADER = f"P6\n{WIDTH} {HEIGHT}\n255\n".encode("ascii")
 LAMPS = ("illuminator_1", "illuminator_2")
-SOLO_LAMPS = ((True, False), (False, True))
 DEFAULT_BRIGHTNESS = 50
 INPUT_EVENT = struct.Struct("@llHHi")
 EV_KEY, KEY_CAMERA = 1, 212
@@ -48,7 +54,7 @@ RED = "#ff666e"
 SAVE_NOTICE_SECONDS = 3
 RESIZE_SETTLE_SECONDS = 0.12
 PROGRAM_NAME = "Микроскоп QX3"
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 REPOSITORY_NAME = "qx3-microscope"
 REPOSITORY = "ToxaSM/qx3-microscope"
 PROJECT_URL = f"https://github.com/{REPOSITORY}"
@@ -59,6 +65,155 @@ WINDOW_PATTERN = re.compile(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)")
 LOGGER = logging.getLogger("qx3")
 LOG_FILENAME = "qx3.log"
 LOG_BACKUPS = 2
+MAX_UPDATE_BYTES = 100 * 1024 ** 2
+
+WINDOWS_UPDATE = r"""
+$ErrorActionPreference = 'Stop'
+$application = $env:QX3_UPDATE_EXE
+$stage = $env:QX3_UPDATE_STAGE
+$candidate = Join-Path $stage 'QX3-Microscope.exe'
+$backup = Join-Path $stage 'previous.exe'
+$installed = $false
+try {
+    $previous = Get-Process -Id ([int]$env:QX3_UPDATE_PID) -ErrorAction SilentlyContinue
+    if ($previous -and -not $previous.WaitForExit(30000)) {
+        throw 'QX3 is still running.'
+    }
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        try {
+            [IO.File]::Replace($candidate, $application, $backup)
+            $installed = $true
+            break
+        } catch [IO.IOException] {
+            if ($attempt -eq 39) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    Start-Process -FilePath $application
+} catch {
+    $failure = $_.Exception.Message
+    if ($installed -and [IO.File]::Exists($backup)) {
+        try { [IO.File]::Replace($backup, $application, $null) }
+        catch { $failure = $failure + [Environment]::NewLine + $_.Exception.Message }
+    }
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][Windows.Forms.MessageBox]::Show($failure, 'QX3 update')
+} finally {
+    if ([IO.File]::Exists($candidate)) { [IO.File]::Delete($candidate) }
+    if ([IO.File]::Exists($backup) -and $installed -and -not $failure) { [IO.File]::Delete($backup) }
+    if (-not [IO.File]::Exists($backup)) { [IO.Directory]::Delete($stage) }
+}
+"""
+
+
+@dataclass(frozen=True)
+class ReleaseAsset:
+    name: str
+    url: str
+    size: int
+    digest: str
+
+
+@lru_cache(maxsize=101)
+def brightness_lut(level):
+    exponent = 2 ** ((DEFAULT_BRIGHTNESS - level) / 30)
+    return tuple(round(255 * (sample / 255) ** exponent) for sample in range(256)) * 3
+
+
+def frame_image(pixels, brightness):
+    frame = Image.frombytes("RGB", (WIDTH, HEIGHT), pixels)
+    return frame if brightness == DEFAULT_BRIGHTNESS else frame.point(brightness_lut(brightness))
+
+
+def riff_chunk(kind, data):
+    return kind + struct.pack("<I", len(data)) + data + (b"\0" if len(data) % 2 else b"")
+
+
+def avi_header(frame_count, largest_frame):
+    main = struct.pack("<14I", round(1_000_000 / VIDEO_FPS), largest_frame * VIDEO_FPS,
+                       0, 0x10, frame_count, 0, 1, largest_frame, WIDTH, HEIGHT, 0, 0, 0, 0)
+    stream = struct.pack("<4s4sIHH8I4h", b"vids", b"MJPG", 0, 0, 0, 0, 1, VIDEO_FPS,
+                         0, frame_count, largest_frame, 0xFFFFFFFF, 0, 0, 0, WIDTH, HEIGHT)
+    bitmap = struct.pack("<IiiHH4sIiiII", 40, WIDTH, HEIGHT, 1, 24, b"MJPG", WIDTH * HEIGHT * 3,
+                         0, 0, 0, 0)
+    video_stream = riff_chunk(b"LIST", b"strl" + riff_chunk(b"strh", stream) + riff_chunk(b"strf", bitmap))
+    return riff_chunk(b"LIST", b"hdrl" + riff_chunk(b"avih", main) + video_stream)
+
+
+class VideoRecording:
+    """Write a real-time MJPEG AVI using Pillow on both platforms."""
+
+    def __init__(self, path, frame):
+        self.path = path
+        self.frame = frame
+        self.started = time.monotonic()
+        self.stopped = threading.Event()
+        self.result = None
+        self.worker = threading.Thread(target=self.write, daemon=True)
+        self.worker.start()
+
+    def write(self):
+        temporary = None
+        limited = False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, suffix=".part", delete=False) as file:
+                temporary = Path(file.name)
+                file.write(b"RIFF\0\0\0\0AVI ")
+                file.write(avi_header(0, 0))
+                movi_start = file.tell()
+                file.write(b"LIST\0\0\0\0movi")
+                index = bytearray()
+                previous = None
+                count = largest_frame = 0
+                due = self.started
+                # The camera frame rate varies. Repeat the latest frame on a fixed time base.
+                while True:
+                    frame = self.frame
+                    if frame is not previous:
+                        jpeg = io.BytesIO()
+                        frame_image(*frame).save(jpeg, format="JPEG", quality=85)
+                        image = jpeg.getvalue()
+                        chunk = riff_chunk(b"00dc", image)
+                        previous = frame
+                    offset = file.tell()
+                    if offset + len(chunk) + len(index) + 24 > VIDEO_LIMIT:
+                        limited = True
+                        break
+                    file.write(chunk)
+                    index.extend(struct.pack("<4s3I", b"00dc", 0x10, offset - (movi_start + 8), len(image)))
+                    largest_frame = max(largest_frame, len(image))
+                    count += 1
+                    due += 1 / VIDEO_FPS
+                    if self.stopped.wait(max(0, due - time.monotonic())):
+                        break
+                    # Resume without writing a backlog after a long scheduler pause.
+                    if time.monotonic() - due > 1:
+                        due = time.monotonic()
+                end_of_video = file.tell()
+                file.write(riff_chunk(b"idx1", bytes(index)))
+                end_of_file = file.tell()
+                file.seek(4)
+                file.write(struct.pack("<I", end_of_file - 8))
+                file.seek(12)
+                file.write(avi_header(count, largest_frame))
+                file.seek(movi_start + 4)
+                file.write(struct.pack("<I", end_of_video - movi_start - 8))
+            if WINDOWS:
+                os.rename(temporary, self.path)
+            else:
+                os.link(temporary, self.path)
+        except (OSError, ValueError, struct.error) as error:
+            result = (False, str(error), False)
+        else:
+            result = (True, "", limited)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.exception("Could not remove temporary video")
+        self.result = result
 
 
 def settings_path():
@@ -156,7 +311,7 @@ def version_number(tag):
     return tuple(map(int, match.groups()))
 
 
-def latest_version():
+def latest_release():
     request = Request(f"https://api.github.com/repos/{REPOSITORY}/releases/latest", headers={
         "Accept": "application/vnd.github+json",
         "User-Agent": f"{REPOSITORY_NAME}/{VERSION}",
@@ -165,7 +320,91 @@ def latest_version():
         metadata = json.loads(response.read(2_000_000))
     if not isinstance(metadata, dict):
         raise ValueError("GitHub вернул неожиданный ответ.")
-    return version_number(metadata.get("tag_name"))
+    tag = metadata.get("tag_name")
+    version = version_number(tag)
+    number = ".".join(map(str, version))
+    name = (f"{REPOSITORY_NAME}-{number}-windows-x64.zip" if WINDOWS
+            else f"{REPOSITORY_NAME}-{number}-1.noarch.rpm")
+    url = f"{PROJECT_URL}/releases/download/{quote(tag, safe='')}/{name}"
+    for asset in metadata.get("assets", []):
+        if not isinstance(asset, dict) or asset.get("name") != name:
+            continue
+        digest, size = asset.get("digest"), asset.get("size")
+        if (asset.get("browser_download_url") == url
+                and isinstance(digest, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+                and type(size) is int and 0 < size <= MAX_UPDATE_BYTES):
+            return version, ReleaseAsset(name, url, size, digest[7:])
+    return version, None
+
+
+def download_update(asset, destination):
+    digest = hashlib.sha256()
+    size = 0
+    request = Request(asset.url, headers={"User-Agent": f"{REPOSITORY_NAME}/{VERSION}"})
+    with urlopen(request, timeout=20) as response, destination.open("xb") as file:
+        final = urlsplit(response.geturl())
+        if final.scheme != "https" or final.hostname not in (
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+        ):
+            raise ValueError("GitHub перенаправил загрузку на неожиданный адрес.")
+        while chunk := response.read(256 * 1024):
+            size += len(chunk)
+            if size > asset.size:
+                raise ValueError("Размер файла не совпадает с данными выпуска.")
+            digest.update(chunk)
+            file.write(chunk)
+    if size != asset.size or digest.hexdigest() != asset.digest:
+        raise ValueError("Контрольная сумма или размер файла не совпадают с данными выпуска.")
+
+
+def stage_windows_update(asset, application):
+    stage = Path(tempfile.mkdtemp(prefix=".qx3-update-", dir=application.parent))
+    archive_path = stage / asset.name
+    executable = stage / "QX3-Microscope.exe"
+    try:
+        download_update(asset, archive_path)
+        with ZipFile(archive_path) as archive:
+            member = archive.getinfo(executable.name)
+            if not 0 < member.file_size <= MAX_UPDATE_BYTES:
+                raise ValueError("Размер программы в ZIP превышает допустимый.")
+            with archive.open(member) as source, executable.open("xb") as destination:
+                if source.read(2) != b"MZ":
+                    raise ValueError("В ZIP отсутствует исполняемый файл Windows.")
+                destination.write(b"MZ")
+                shutil.copyfileobj(source, destination)
+        archive_path.unlink()
+    except Exception:
+        archive_path.unlink(missing_ok=True)
+        executable.unlink(missing_ok=True)
+        stage.rmdir()
+        raise
+    return stage
+
+
+def launch_windows_update(application, stage):
+    environment = dict(os.environ, QX3_UPDATE_EXE=str(application), QX3_UPDATE_STAGE=str(stage),
+                       QX3_UPDATE_PID=str(os.getpid()), PYINSTALLER_RESET_ENVIRONMENT="1")
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    subprocess.Popen([str(powershell), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                      "-Command", WINDOWS_UPDATE], env=environment, creationflags=NO_CONSOLE)
+
+
+def install_linux_update(asset):
+    pkexec = shutil.which("pkexec")
+    dnf, rpm = shutil.which("dnf"), shutil.which("rpm")
+    if not pkexec or not (dnf or rpm):
+        raise OSError("Для установки нужны pkexec и dnf или rpm.")
+    with tempfile.TemporaryDirectory(prefix="qx3-update-") as directory:
+        package = Path(directory) / asset.name
+        download_update(asset, package)
+        installer = [dnf, "-y", "install"] if dnf else [rpm, "-U"]
+        result = subprocess.run([pkexec, *installer, str(package)], capture_output=True,
+                                text=True, errors="replace", timeout=600)
+        if result.returncode:
+            LOGGER.warning("RPM update failed (%s): %s", result.returncode, result.stderr[-1500:])
+            if result.returncode in (126, 127):
+                raise OSError("Установка отменена или системе не удалось запросить права администратора.")
+            raise OSError("Пакетный менеджер не установил обновление. Подробности в журнале.")
 
 
 
@@ -272,6 +511,15 @@ def action_icon(root, action, color, size=30, lit=False):
         draw.arc((38, 20, 89, 50), 180, 360, fill=color, width=8)
         draw.ellipse((44, 49, 84, 89), outline=color, width=8)
         draw.ellipse((94, 49, 104, 59), fill=color)
+    elif action == "record":
+        draw.ellipse((25, 25, 103, 103), fill=color)
+    elif action == "stop":
+        draw.rounded_rectangle((24, 24, 104, 104), radius=13, fill=color)
+    elif action == "folder":
+        draw.line(((15, 98), (15, 34), (47, 34), (57, 48), (108, 48), (108, 58)),
+                  fill=color, width=8, joint="curve")
+        draw.line(((15, 98), (31, 62), (118, 62), (106, 98), (15, 98)),
+                  fill=color, width=8, joint="curve")
     elif action == "gear":
         # A toothed outline with an open centre stays legible at toolbar size.
         points = []
@@ -313,10 +561,18 @@ class Microscope:
         self.diagnostic_status = tk.StringVar(root, logging_error)
         self.update_events = queue.SimpleQueue()
         self.update_in_progress = False
+        self.update_install_events = queue.SimpleQueue()
+        self.update_installing = False
+        self.update_asset = None
+        self.settings_update_button = None
         self.device = None
         self.process = None
         self.capture_errors = None
         self.shutter = None
+        self.shutter_held = False
+        self.shutter_timer = None
+        self.recording = None
+        self.recording_from_shutter = False
         self.windows_capture = None
         self.windows_events = queue.SimpleQueue()
         self.connection_events = queue.SimpleQueue()
@@ -331,19 +587,20 @@ class Microscope:
         self.resize_deadline = 0
         self.rendered_frame = None
         self.rendered_size = None
+        self.rendered_brightness = None
         self.fit_window = tk.BooleanVar(
             root, self.settings["remember_window"] and self.settings["fit_window"],
         )
         self.lamps = [tk.BooleanVar(root) for _ in LAMPS]
         self.lamp_state = (False, False)
-        self.brightness_levels = {mode: DEFAULT_BRIGHTNESS for mode in (*SOLO_LAMPS, (True, True))}
-        self.brightness_applied = DEFAULT_BRIGHTNESS
+        self.brightness = DEFAULT_BRIGHTNESS
         self.brightness_timer = None
-        self.brightness_values = [tk.DoubleVar(root, DEFAULT_BRIGHTNESS) for _ in LAMPS]
-        self.brightness_text = [tk.StringVar(root) for _ in LAMPS]
+        self.brightness_value = tk.DoubleVar(root, self.brightness)
+        self.brightness_text = tk.StringVar(root, f"{self.brightness}%")
         self.status = tk.StringVar(root)
         self.shutter_status = tk.StringVar(root)
         self.capture_error = tk.StringVar(root)
+        self.video_error = tk.StringVar(root)
 
         root.title(PROGRAM_NAME)
         root.configure(background=NAVY)
@@ -391,7 +648,8 @@ class Microscope:
         self.update_banner = ttk.Frame(panel, style="QX3.TFrame")
         self.update_banner_label = ttk.Label(self.update_banner, style="Update.TLabel")
         self.update_banner_label.pack(side="left")
-        self.update_release_button = ttk.Button(self.update_banner, text="Открыть выпуск")
+        self.update_release_button = ttk.Button(self.update_banner, text="Обновить",
+                                                command=self.install_update, style="Media.TButton")
         self.update_release_button.pack(side="right")
 
         self.stage = tk.Frame(panel, background=VIEW_DARK, padx=8, pady=8,
@@ -420,6 +678,19 @@ class Microscope:
         }
         self.fit_background = self.preview.create_image(0, 0, tags="fit")
         self.fit_icon = self.preview.create_image(0, 0, image=self.fit_symbol, tags="fit")
+        brightness_panel = ttk.Frame(self.preview, style="Brightness.TFrame", padding=(3, 5))
+        ttk.Label(brightness_panel, text="Яркость\nкадра", justify="center",
+                  style="Brightness.TLabel").pack()
+        self.brightness_slider = ttk.Scale(
+            brightness_panel, from_=100, to=0, orient="vertical", length=90,
+            variable=self.brightness_value, style="Brightness.Vertical.TScale",
+            command=self.brightness_changed,
+        )
+        self.brightness_slider.pack(pady=4)
+        self.brightness_slider.state(["disabled"])
+        ttk.Label(brightness_panel, textvariable=self.brightness_text,
+                  style="Brightness.TLabel").pack()
+        self.brightness_overlay = self.preview.create_window(0, 0, window=brightness_panel, anchor="n")
         self.preview.tag_bind("fit", "<Enter>", lambda _event: self.highlight_fit(True))
         self.preview.tag_bind("fit", "<Leave>", lambda _event: self.highlight_fit(False))
         self.preview.tag_bind("fit", "<Button-1>", self.toggle_fit)
@@ -441,28 +712,25 @@ class Microscope:
         for index, button in enumerate(self.lamp_buttons):
             controls.columnconfigure(index, weight=1, uniform="lamps")
             button.grid(row=0, column=index, sticky="ew", padx=(0, 4) if index == 0 else (4, 0))
-        self.brightness_sliders = []
-        for lamp_index, column in enumerate((1, 0)):
-            slider_panel = ttk.Frame(controls, style="QX3.TFrame")
-            slider_panel.grid(row=1, column=column, sticky="ew", pady=(5, 0),
-                              padx=(4, 0) if column else (0, 4))
-            ttk.Label(slider_panel, textvariable=self.brightness_text[lamp_index],
-                      style="Brightness.TLabel").pack(anchor="w", padx=8)
-            slider = ttk.Scale(
-                slider_panel, from_=0, to=100, orient="horizontal",
-                variable=self.brightness_values[lamp_index], style="Brightness.Horizontal.TScale",
-                command=lambda value, index=lamp_index: self.brightness_changed(index, value),
-            )
-            slider.pack(fill="x", padx=8, pady=(2, 0))
-            self.brightness_sliders.append(slider)
-        self.refresh_brightness_sliders(adjustable=False)
         self.save_button = ttk.Button(
             panel, text="Сделать снимок", image=self.capture_icon, compound="left",
             command=self.save, style="Capture.TButton",
         )
         self.save_button.pack(fill="x")
+        media = ttk.Frame(panel, style="QX3.TFrame")
+        media.pack(fill="x", pady=(6, 0))
+        self.record_icon = action_icon(root, "record", RED, size=20)
+        self.stop_icon = action_icon(root, "stop", RED, size=20)
+        self.folder_icon = action_icon(root, "folder", "#d0efff", size=22)
+        self.record_button = ttk.Button(
+            media, text="Записать видео", image=self.record_icon, compound="left",
+            command=self.toggle_recording, style="Media.TButton",
+        )
+        self.record_button.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(media, text="Папка", image=self.folder_icon, compound="left",
+                   command=self.open_picture_folder, style="Media.TButton").pack(side="right")
         self.messages = ttk.Frame(panel, style="QX3.TFrame")
-        for row, message in enumerate((self.status, self.shutter_status, self.capture_error)):
+        for row, message in enumerate((self.status, self.shutter_status, self.capture_error, self.video_error)):
             label = ttk.Label(self.messages, textvariable=message, wraplength=430, justify="left",
                               padding=(10, 7), style="Error.TLabel")
             label.grid(row=row, column=0, sticky="ew", pady=(0, 5))
@@ -489,12 +757,13 @@ class Microscope:
                         font=("DejaVu Sans", 10, "bold"))
         style.configure("Error.TLabel", background="#45263e", foreground="#ffe0e4",
                         font=("DejaVu Sans", 10))
-        style.configure("Brightness.TLabel", background=NAVY, foreground=MUTED_BLUE,
+        style.configure("Brightness.TFrame", background=VIEW_DARK)
+        style.configure("Brightness.TLabel", background=VIEW_DARK, foreground=MUTED_BLUE,
                         font=("DejaVu Sans", 9))
-        style.configure("Brightness.Horizontal.TScale", troughcolor="#193458",
-                        background="#28619f", bordercolor=NAVY, lightcolor="#28619f",
-                        darkcolor="#28619f")
-        style.map("Brightness.Horizontal.TScale",
+        style.configure("Brightness.Vertical.TScale", troughcolor="#193458",
+                        background="#28619f", bordercolor=VIEW_DARK, lightcolor="#28619f",
+                        darkcolor="#28619f", sliderlength=16)
+        style.map("Brightness.Vertical.TScale",
                   background=[("disabled", "#314358"), ("active", GREEN)])
         style.configure("SettingsTitle.TLabel", background=SETTINGS_PANEL, foreground=WHITE,
                         font=("DejaVu Sans", 12, "bold"))
@@ -509,6 +778,8 @@ class Microscope:
              ("#174586", "#2159a5", "#237962", "#12294f")),
             ("Capture.TButton", 14, (10, 12), "#122e19", NAVY,
              (GREEN, "#b7f46c", "#8dcc38", "#446336")),
+            ("Media.TButton", 10, (8, 5), WHITE, NAVY,
+             ("#174586", "#2159a5", "#1a5097", "#12294f")),
             ("Gear.TButton", 10, (7, 5), WHITE, NAVY,
              ("#1a427e", "#2159a5", "#2159a5", "#12294f")),
             ("Retry.TButton", 10, (4, 2), WHITE, FRAME_BLUE,
@@ -662,7 +933,10 @@ class Microscope:
                        command=command, style="SettingsAction.TButton").grid(
                 row=0, column=index, sticky="ew", padx=(0, 4) if index == 0 else (4, 0),
             )
-        self.update_status.set("")
+        self.settings_update_button = ttk.Button(
+            github_panel, text="Обновить", command=self.install_update, style="SettingsAction.TButton",
+        )
+        self.refresh_update_buttons()
         ttk.Label(github_panel, textvariable=self.update_status, wraplength=455,
                   style="SettingsText.TLabel").pack(anchor="w", pady=(5, 0))
 
@@ -732,6 +1006,8 @@ class Microscope:
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
     def check_updates_manually(self):
+        if self.update_installing:
+            return
         self.update_status.set("Проверяем GitHub…")
         self.check_updates()
 
@@ -740,7 +1016,7 @@ class Microscope:
         self.check_updates()
 
     def check_updates(self):
-        if self.update_in_progress:
+        if self.update_in_progress or self.update_installing:
             return
         self.update_in_progress = True
         threading.Thread(target=self.fetch_update, daemon=True).start()
@@ -748,13 +1024,13 @@ class Microscope:
     def fetch_update(self):
         release, error = None, ""
         try:
-            release = latest_version()
+            release = latest_release()
         except HTTPError as failure:
             error = ("Репозиторий или опубликованный выпуск не найден."
                      if failure.code == 404 else f"GitHub ответил ошибкой {failure.code}.")
         except (URLError, OSError):
             error = "Не удалось подключиться к GitHub."
-        except (ValueError, KeyError) as failure:
+        except (ValueError, KeyError, TypeError) as failure:
             error = f"Не удалось прочитать версию выпуска: {failure}"
         self.update_events.put((release, error))
 
@@ -764,21 +1040,94 @@ class Microscope:
         except queue.Empty:
             return
         self.update_in_progress = False
-        newer = release is not None and release > version_number(VERSION)
-        if newer:
-            tag = ".".join(map(str, release))
-            message = f"Доступна версия {tag}"
-            self.update_banner_label.configure(text=message)
-            self.update_release_button.configure(
-                command=lambda: self.open_link(f"{PROJECT_URL}/releases/latest"),
-            )
-            self.update_banner.pack(before=self.stage, fill="x", pady=(0, 8))
+        if release is not None and release[0] > version_number(VERSION):
+            version, self.update_asset = release
+            tag = ".".join(map(str, version))
+            message = f"Доступна версия {tag}."
+            if self.update_asset is None:
+                message += " Проверенный пакет для этой системы пока недоступен."
+            self.set_update_status(message, banner=True)
         else:
-            message = error or f"Установлена актуальная версия {VERSION}."
             if not error:
+                self.update_asset = None
                 self.update_banner.pack_forget()
-        if self.settings_window is not None:
-            self.update_status.set(message)
+            self.set_update_status(error or f"Установлена актуальная версия {VERSION}.")
+        self.refresh_update_buttons()
+
+    def set_update_status(self, message, banner=False):
+        self.update_status.set(message)
+        if banner:
+            self.update_banner_label.configure(text=message, wraplength=310)
+            self.update_banner.pack(before=self.stage, fill="x", pady=(0, 8))
+
+    def refresh_update_buttons(self):
+        update = self.settings_update_button
+        if self.update_asset is None:
+            self.update_release_button.pack_forget()
+            if update is not None and update.winfo_exists():
+                update.pack_forget()
+            return
+        state = "disabled" if self.update_installing else "!disabled"
+        self.update_release_button.pack(side="right", padx=(5, 0))
+        self.update_release_button.state([state])
+        if update is not None and update.winfo_exists():
+            update.pack(anchor="w", pady=(8, 0))
+            update.state([state])
+
+    def install_update(self):
+        if self.update_asset is None or self.update_installing or self.update_in_progress:
+            return
+        if self.recording is not None:
+            self.set_update_status("Завершите запись видео перед обновлением.", banner=True)
+            return
+        if WINDOWS and not getattr(sys, "frozen", False):
+            self.set_update_status("Запустите собранный EXE для обновления.", banner=True)
+            return
+        self.update_installing = True
+        self.record_button.state(["disabled"])
+        message = ("Скачиваем обновление…" if WINDOWS
+                   else "Скачиваем обновление. Для установки система запросит подтверждение.")
+        self.set_update_status(message, banner=True)
+        self.refresh_update_buttons()
+        threading.Thread(target=self.prepare_update, args=(self.update_asset,), daemon=True).start()
+
+    def prepare_update(self, asset):
+        stage, error = None, ""
+        try:
+            if WINDOWS:
+                stage = stage_windows_update(asset, Path(sys.executable).resolve())
+            else:
+                install_linux_update(asset)
+        except (OSError, ValueError, KeyError, BadZipFile, RuntimeError, subprocess.TimeoutExpired) as failure:
+            LOGGER.warning("Could not install update: %s", failure)
+            error = str(failure)
+        self.update_install_events.put((stage, error))
+
+    def finish_update(self):
+        try:
+            stage, error = self.update_install_events.get_nowait()
+        except queue.Empty:
+            return
+        self.update_installing = False
+        if stage is not None:
+            try:
+                launch_windows_update(Path(sys.executable).resolve(), stage)
+            except (OSError, KeyError) as failure:
+                LOGGER.warning("Could not launch Windows updater: %s", failure)
+                (stage / "QX3-Microscope.exe").unlink(missing_ok=True)
+                stage.rmdir()
+                error = str(failure)
+            else:
+                self.close()
+                return True
+        if not error:
+            self.update_asset = None
+            self.set_update_status("Обновление установлено. Перезапустите программу.", banner=True)
+        else:
+            self.set_update_status(f"Обновление не установлено. {error}", banner=True)
+        if self.last_frame is not None:
+            self.record_button.state(["!disabled"])
+        self.refresh_update_buttons()
         if error:
             LOGGER.warning("Release check failed: %s", error)
         else:
@@ -805,9 +1154,10 @@ class Microscope:
         self.rendered_frame = None
         self.preview.itemconfigure(self.preview_image, image="")
         self.save_button.state(["disabled"])
+        self.record_button.state(["disabled"])
         for button in self.lamp_buttons:
             button.state(["disabled"])
-        self.refresh_brightness_sliders(adjustable=False)
+        self.brightness_slider.state(["disabled"])
         if WINDOWS:
             self.connect_windows()
         else:
@@ -823,7 +1173,6 @@ class Microscope:
         self.frames = deque(maxlen=1)
         self.windows_events = queue.SimpleQueue()
         self.lamp_state = (False, False)
-        self.brightness_applied = DEFAULT_BRIGHTNESS
         for lamp in self.lamps:
             lamp.set(False)
         self.windows_capture = Capture(self.frames, self.windows_events)
@@ -838,17 +1187,13 @@ class Microscope:
                 self.capture_failed(value)
                 return
             if event == "lights":
-                self.lamp_state, self.brightness_applied = value
+                self.lamp_state = value
                 LOGGER.info("Lights: lower=%s upper=%s", *self.lamp_state)
                 self.status.set("")
                 for button in self.lamp_buttons:
                     button.state(["!disabled"])
-                self.refresh_brightness_sliders()
-            elif event == "brightness":
-                self.brightness_applied = value
-                LOGGER.info("Camera brightness: %s", value)
-            elif event == "shot" and self.save_button.instate(["!disabled"]):
-                self.save()
+            elif event == "shutter":
+                self.handle_shutter(value)
 
     def probe_connection(self):
         try:
@@ -856,7 +1201,7 @@ class Microscope:
                 if not shutil.which(program):
                     raise RuntimeError(f"В системе отсутствует {program}.")
             device = find_qx3()
-            lamp_values = v4l2(device, "--get-ctrl=" + ",".join((*LAMPS, "brightness")))
+            lamp_values = v4l2(device, "--get-ctrl=" + ",".join(LAMPS))
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             self.connection_events.put((None, "", str(error)))
         else:
@@ -876,10 +1221,6 @@ class Microscope:
             self.lamp_state = tuple(
                 bool(re.search(rf"^{name}: 1$", lamp_values, re.MULTILINE)) for name in LAMPS
             )
-            brightness = re.search(r"^brightness: (\d+)$", lamp_values, re.MULTILINE)
-            self.brightness_applied = int(brightness[1]) if brightness else DEFAULT_BRIGHTNESS
-            if any(self.lamp_state):
-                self.brightness_levels[self.lamp_state] = self.brightness_applied
             for lamp, enabled in zip(self.lamps, self.lamp_state):
                 lamp.set(enabled)
             self.frames = deque(maxlen=1)
@@ -929,12 +1270,35 @@ class Microscope:
         if not events:
             self.disconnect_shutter()
             return
-        if self.save_button.instate(["!disabled"]):
-            if any((kind, code, value) == (EV_KEY, KEY_CAMERA, 1)
-                   for _, _, kind, code, value in INPUT_EVENT.iter_unpack(events)):
+        for _, _, kind, code, value in INPUT_EVENT.iter_unpack(events):
+            if (kind, code) == (EV_KEY, KEY_CAMERA) and value in (0, 1):
+                self.handle_shutter(bool(value))
+
+    def handle_shutter(self, down):
+        if down:
+            if not self.shutter_held and self.last_frame is not None:
+                self.shutter_held = True
+                self.shutter_timer = self.root.after(SHUTTER_HOLD_MS, self.record_from_shutter)
+        elif self.shutter_held:
+            self.shutter_held = False
+            if self.shutter_timer is not None:
+                self.root.after_cancel(self.shutter_timer)
+                self.shutter_timer = None
                 self.save()
+            elif self.recording_from_shutter:
+                self.stop_recording()
+
+    def record_from_shutter(self):
+        self.shutter_timer = None
+        self.start_recording(from_shutter=True)
 
     def disconnect_shutter(self):
+        if self.shutter_timer is not None:
+            self.root.after_cancel(self.shutter_timer)
+            self.shutter_timer = None
+        self.shutter_held = False
+        if self.recording_from_shutter:
+            self.stop_recording()
         if self.shutter is not None:
             self.root.deletefilehandler(self.shutter)
             os.close(self.shutter)
@@ -951,8 +1315,12 @@ class Microscope:
         self.preview_size = size
         self.resize_deadline = time.monotonic() + RESIZE_SETTLE_SECONDS
         self.preview.coords(self.preview_image, event.width // 2, event.height // 2)
-        self.preview.coords(self.fit_background, event.width - 27, 27)
-        self.preview.coords(self.fit_icon, event.width - 27, 27)
+        brightness_bounds = self.preview.bbox(self.brightness_overlay)
+        brightness_width = brightness_bounds[2] - brightness_bounds[0]
+        controls_x = event.width - max(27, (brightness_width + 1) // 2 + 3)
+        self.preview.coords(self.fit_background, controls_x, 27)
+        self.preview.coords(self.fit_icon, controls_x, 27)
+        self.preview.coords(self.brightness_overlay, controls_x, 55)
         self.invalidate_preview()
 
     def highlight_fit(self, highlighted):
@@ -985,25 +1353,34 @@ class Microscope:
         size = (max(1, round(WIDTH * scale)), max(1, round(HEIGHT * scale))) if (
             self.fit_window.get() or scale < 1
         ) else (WIDTH, HEIGHT)
-        if self.last_frame is self.rendered_frame and size == self.rendered_size:
+        brightness = self.brightness
+        if (self.last_frame is self.rendered_frame and size == self.rendered_size
+                and brightness == self.rendered_brightness):
             return
         started = time.monotonic()
         if size != (WIDTH, HEIGHT):
-            frame = Image.frombytes("RGB", (WIDTH, HEIGHT), self.last_frame)
+            frame = frame_image(self.last_frame, brightness)
             resized = frame.resize(size, Image.Resampling.BILINEAR)
             header = f"P6\n{size[0]} {size[1]}\n255\n".encode("ascii")
             self.display_photo.configure(data=header + resized.tobytes(), format="PPM")
         else:
-            self.display_photo.configure(data=PPM_HEADER + self.last_frame, format="PPM")
+            pixels = self.last_frame if brightness == DEFAULT_BRIGHTNESS else frame_image(
+                self.last_frame, brightness,
+            ).tobytes()
+            self.display_photo.configure(data=PPM_HEADER + pixels, format="PPM")
         self.preview.itemconfigure(self.preview_image, image=self.display_photo)
         self.rendered_frame = self.last_frame
         self.rendered_size = size
+        self.rendered_brightness = brightness
         if resized_view:
             LOGGER.info("Preview %sx%s, video %sx%s rendered in %.1f ms",
                         width, height, *size, (time.monotonic() - started) * 1000)
 
     def update_preview(self):
         self.show_update_result()
+        if self.finish_update():
+            return
+        self.update_recording()
         if WINDOWS:
             self.handle_windows_events()
         if self.process is not None and self.process.poll() is not None:
@@ -1012,12 +1389,16 @@ class Microscope:
             self.capture_failed(error)
         if (self.process is not None or self.windows_capture is not None) and self.frames:
             self.last_frame = self.frames.pop()
+            if self.recording is not None and not self.recording.stopped.is_set():
+                self.recording.frame = (self.last_frame, self.brightness)
             self.invalidate_preview()
             if self.save_button.instate(["disabled"]):
                 self.save_button.state(["!disabled"])
+                if self.recording is None and not self.update_installing:
+                    self.record_button.state(["!disabled"])
                 for button in self.lamp_buttons:
                     button.state(["!disabled"])
-                self.refresh_brightness_sliders()
+                self.brightness_slider.state(["!disabled"])
                 self.show_connection(True)
                 self.status.set("")
                 LOGGER.info("Received first camera frame")
@@ -1035,24 +1416,22 @@ class Microscope:
         self.preview.itemconfigure(self.preview_image, image="")
         self.show_disconnected(error or "Видеопоток остановлен. Проверьте подключение микроскопа.")
         self.save_button.state(["disabled"])
+        self.record_button.state(["disabled"])
         for button, lamp, enabled in zip(self.lamp_buttons[::-1], self.lamps, self.lamp_state):
             button.state(["disabled"])
             lamp.set(enabled)
-        self.refresh_brightness_sliders(adjustable=False)
+        self.brightness_slider.state(["disabled"])
 
     def set_lamps(self):
-        self.cancel_brightness()
         requested = tuple(lamp.get() for lamp in self.lamps)
-        brightness = self.brightness_levels.get(requested, self.brightness_applied)
         if self.windows_capture is not None:
             for button in self.lamp_buttons:
                 button.state(["disabled"])
-            self.refresh_brightness_sliders(adjustable=False)
-            self.windows_capture.set_lights(*requested, brightness)
+            self.windows_capture.set_lights(*requested)
             return
         settings = ",".join(f"{name}={int(enabled)}" for name, enabled in zip(LAMPS, requested))
         try:
-            v4l2(self.device, f"--set-ctrl={settings},brightness={brightness}")
+            v4l2(self.device, f"--set-ctrl={settings}")
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             LOGGER.warning("Could not change light settings: %s", error)
             for lamp, enabled in zip(self.lamps, self.lamp_state):
@@ -1060,52 +1439,93 @@ class Microscope:
             self.status.set(f"Подсветка: {error}")
         else:
             self.lamp_state = requested
-            self.brightness_applied = brightness
             self.status.set("")
             LOGGER.info("Lights: lower=%s upper=%s", *requested)
-        self.refresh_brightness_sliders()
 
-    def refresh_brightness_sliders(self, adjustable=True):
-        for index, enabled in enumerate(self.lamp_state):
-            mode = self.lamp_state if enabled else SOLO_LAMPS[index]
-            brightness = self.brightness_levels[mode]
-            self.brightness_values[index].set(brightness)
-            self.brightness_text[index].set(f"Яркость изображения · {brightness}%")
-            self.brightness_sliders[index].state(["!disabled" if adjustable and enabled else "disabled"])
-
-    def brightness_changed(self, index, value):
-        if not self.lamp_state[index] or self.brightness_sliders[index].instate(["disabled"]):
+    def brightness_changed(self, value):
+        if self.brightness_slider.instate(["disabled"]):
             return
         brightness = round(float(value))
-        self.brightness_levels[self.lamp_state] = brightness
-        self.refresh_brightness_sliders()
+        if brightness == self.brightness:
+            return
+        self.brightness = brightness
+        if self.recording is not None and not self.recording.stopped.is_set():
+            self.recording.frame = (self.last_frame, brightness)
+        self.brightness_text.set(f"{brightness}%")
+        self.invalidate_preview()
         self.cancel_brightness()
-        self.brightness_timer = self.root.after(120, self.apply_brightness)
+        self.brightness_timer = self.root.after(120, self.log_brightness)
 
     def cancel_brightness(self):
         if self.brightness_timer is not None:
             self.root.after_cancel(self.brightness_timer)
             self.brightness_timer = None
 
-    def apply_brightness(self):
+    def log_brightness(self):
         self.brightness_timer = None
-        brightness = self.brightness_levels.get(self.lamp_state, self.brightness_applied)
-        if brightness == self.brightness_applied:
+        LOGGER.info("Image brightness: %s", self.brightness)
+
+    def start_recording(self, from_shutter=False):
+        if self.recording is not None or self.last_frame is None or self.update_installing:
             return
-        if self.windows_capture is not None:
-            self.windows_capture.set_brightness(brightness)
-            return
-        try:
-            v4l2(self.device, f"--set-ctrl=brightness={brightness}")
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-            LOGGER.warning("Could not change camera brightness: %s", error)
-            self.status.set(f"Яркость: {error}")
-            self.brightness_levels[self.lamp_state] = self.brightness_applied
-            self.refresh_brightness_sliders()
+        path = self.picture_folder / datetime.now().strftime("QX3-%Y%m%d-%H%M%S-%f.avi")
+        self.close_save_notice()
+        self.video_error.set("")
+        self.recording = VideoRecording(path, (self.last_frame, self.brightness))
+        self.recording_from_shutter = from_shutter
+        self.record_button.configure(text="Остановить · 0:00", image=self.stop_icon)
+        LOGGER.info("Started AVI recording by %s", "shutter" if from_shutter else "interface")
+
+    def toggle_recording(self):
+        if self.recording is None:
+            self.start_recording()
         else:
-            self.brightness_applied = brightness
-            self.status.set("")
-            LOGGER.info("Camera brightness: %s", brightness)
+            self.stop_recording()
+
+    def stop_recording(self):
+        if self.recording is not None:
+            self.recording.stopped.set()
+            self.recording_from_shutter = False
+            self.record_button.configure(text="Сохраняем видео…")
+            self.record_button.state(["disabled"])
+
+    def update_recording(self, notify=True):
+        recording = self.recording
+        if recording is None:
+            return
+        if recording.result is None:
+            if not recording.stopped.is_set():
+                minutes, seconds = divmod(int(time.monotonic() - recording.started), 60)
+                label = f"Остановить · {minutes}:{seconds:02d}"
+                if self.record_button.cget("text") != label:
+                    self.record_button.configure(text=label)
+            return
+        self.recording = None
+        self.recording_from_shutter = False
+        self.record_button.configure(text="Записать видео", image=self.record_icon)
+        self.record_button.state(["!disabled" if self.last_frame is not None else "disabled"])
+        success, error, limited = recording.result
+        if not success:
+            LOGGER.warning("Could not save AVI: %s", error)
+            self.video_error.set(f"Видео не сохранено: {error}")
+        else:
+            LOGGER.info("Saved AVI recording")
+            if limited:
+                self.video_error.set("Запись остановлена при достижении 1 ГиБ. Видео сохранено.")
+            if notify:
+                self.show_save_notice(recording.path, "Видео сохранено")
+
+    def open_picture_folder(self):
+        try:
+            self.picture_folder.mkdir(parents=True, exist_ok=True)
+            if WINDOWS:
+                os.startfile(str(self.picture_folder))
+            else:
+                subprocess.Popen(["xdg-open", str(self.picture_folder)], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as error:
+            LOGGER.warning("Could not open pictures folder: %s", error)
+            self.capture_error.set(f"Не удалось открыть папку: {error}")
 
     def save(self):
         if self.last_frame is None:
@@ -1113,7 +1533,7 @@ class Microscope:
         destination = self.picture_folder / datetime.now().strftime("QX3-%Y%m%d-%H%M%S-%f.png")
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            frame = Image.frombytes("RGB", (WIDTH, HEIGHT), self.last_frame)
+            frame = frame_image(self.last_frame, self.brightness)
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as file:
@@ -1134,7 +1554,7 @@ class Microscope:
             self.capture_error.set("")
             self.show_save_notice(destination)
 
-    def show_save_notice(self, destination):
+    def show_save_notice(self, destination, title="Снимок сохранён"):
         self.close_save_notice()
         popup = tk.Toplevel(self.root)
         self.save_popup = popup
@@ -1147,7 +1567,7 @@ class Microscope:
 
         header = tk.Frame(popup, background=FRAME_BLUE)
         header.pack(fill="x", padx=13, pady=(9, 2))
-        tk.Label(header, text="Снимок сохранён", font=("DejaVu Sans", 12, "bold"),
+        tk.Label(header, text=title, font=("DejaVu Sans", 12, "bold"),
                  foreground=GREEN, background=FRAME_BLUE).pack(side="left")
         close = tk.Button(header, text="×", command=self.close_save_notice,
                           relief="flat", borderwidth=0, highlightthickness=0,
@@ -1183,7 +1603,7 @@ class Microscope:
         self.notice_timer = self.root.after(33, self.update_save_countdown, countdown, deadline)
 
     def activate_save_notice(self, popup):
-        if self.save_popup == popup and popup.winfo_viewable():
+        if self.save_popup == popup and popup.winfo_viewable() and self.recording is None:
             popup.grab_set()
             popup.focus_set()
 
@@ -1197,6 +1617,7 @@ class Microscope:
 
     def stop_capture(self):
         self.cancel_brightness()
+        self.stop_recording()
         self.disconnect_shutter()
         if self.windows_capture is not None:
             self.windows_capture.stop()
@@ -1219,6 +1640,15 @@ class Microscope:
                 process.wait()
 
     def close(self):
+        if self.update_installing:
+            self.set_update_status("Дождитесь завершения обновления.", banner=True)
+            return
+        if self.recording is not None:
+            self.stop_recording()
+            if self.recording.result is None:
+                self.root.after(50, self.close)
+                return
+            self.update_recording(notify=False)
         for timer in (self.restore_timer, self.preview_timer, self.startup_update_timer):
             if timer is not None:
                 self.root.after_cancel(timer)

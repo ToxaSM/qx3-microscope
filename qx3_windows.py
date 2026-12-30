@@ -75,7 +75,6 @@ class UsbCamera:
         self.iso_pending = set()
         self.image = bytearray()
         self.frames = []
-        self.shutter_down = False
 
     def __enter__(self):
         return self
@@ -169,18 +168,12 @@ class UsbCamera:
         self.write(0x22, 0x90, 0x8F, 0x50)
         self.write(0x24, 2, 0, 0xE0 | (0 if lower else 2) | (0 if upper else 8))
 
-    def set_brightness(self, brightness):
-        self.write(0xA3, brightness, 48, 50)
-
-    def shutter_pressed(self):
+    def read_shutter(self):
         down = not (self.read(0x23, 4)[1] & 2)
-        pressed = down and not self.shutter_down
-        self.shutter_down = down
-        if not down:
-            return False
-        self.write(0x24, 3, 0xDF, 0xDF)
-        self.write(0x24, 3, 0xFF, 0xFF)
-        return pressed
+        if down:
+            self.write(0x24, 3, 0xDF, 0xDF)
+            self.write(0x24, 3, 0xFF, 0xFF)
+        return down
 
     def queue_iso(self):
         descriptors = b"".join(ISO.pack(index * PACKET_SIZE, PACKET_SIZE, 0, 0)
@@ -236,7 +229,7 @@ class Capture:
     def __init__(self, frames, events):
         self.frames = frames
         self.events = events
-        self.controls = queue.SimpleQueue()
+        self.lights = queue.SimpleQueue()
         self.stopping = threading.Event()
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
@@ -244,17 +237,15 @@ class Capture:
     def stop(self):
         self.stopping.set()
 
-    def set_lights(self, lower, upper, brightness):
-        self.controls.put(("lights", (lower, upper), brightness))
-
-    def set_brightness(self, brightness):
-        self.controls.put(("brightness", None, brightness))
+    def set_lights(self, lower, upper):
+        self.lights.put((lower, upper))
 
     def run(self):
         try:
             with UsbCamera() as camera:
                 camera.initialize()
                 last_frame = last_shutter_poll = time.monotonic()
+                shutter_down = False
                 while not self.stopping.is_set():
                     camera.response()
                     now = time.monotonic()
@@ -265,17 +256,17 @@ class Capture:
                     if now - last_frame > 7:
                         raise OSError("QX3 не передаёт кадры. Переподключите микроскоп.")
                     if now - last_shutter_poll > 0.17:
-                        if camera.shutter_pressed():
-                            self.events.put(("shot", None))
+                        down = camera.read_shutter()
+                        if down != shutter_down:
+                            self.events.put(("shutter", down))
+                            shutter_down = down
                         last_shutter_poll = now
                     try:
-                        event, lights, brightness = self.controls.get_nowait()
+                        lights = self.lights.get_nowait()
                     except queue.Empty:
                         continue
-                    if lights is not None:
-                        camera.set_lights(*lights)
-                    camera.set_brightness(brightness)
-                    self.events.put((event, (lights, brightness) if lights is not None else brightness))
+                    camera.set_lights(*lights)
+                    self.events.put(("lights", lights))
         except OSError as error:
             if not self.stopping.is_set():
                 self.events.put(("error", str(error)))

@@ -1,5 +1,5 @@
 Name:           qx3-microscope
-Version:        1.2.2
+Version:        1.3.0
 Release:        1
 Summary:        Intel Play QX3 microscope viewer for MOS 12
 License:        LicenseRef-Unspecified
@@ -13,7 +13,7 @@ Requires:       v4l-utils
 Requires:       ffmpeg
 
 %description
-Live video, lamp controls and PNG snapshots for the Intel Play QX3 USB
+Live preview, lamp controls, PNG snapshots and AVI recording for the Intel Play QX3 USB
 microscope. The camera button is available to the active desktop user.
 
 %prep

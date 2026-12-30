@@ -1,5 +1,5 @@
 Name:           qx3-microscope
-Version:        1.2.0
+Version:        1.2.2
 Release:        1
 Summary:        Intel Play QX3 microscope viewer for MOS 12
 License:        LicenseRef-Unspecified

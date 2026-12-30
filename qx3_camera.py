@@ -3,6 +3,7 @@
 
 import io
 import json
+import logging
 import math
 import os
 import queue
@@ -18,10 +19,12 @@ import tkinter as tk
 import webbrowser
 from collections import deque
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from tkinter import ttk
+from tkinter import filedialog, ttk
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from PIL import Image, ImageDraw
 
@@ -30,6 +33,8 @@ WIDTH, HEIGHT = 352, 288
 FRAME_BYTES = WIDTH * HEIGHT * 3
 PPM_HEADER = f"P6\n{WIDTH} {HEIGHT}\n255\n".encode("ascii")
 LAMPS = ("illuminator_1", "illuminator_2")
+SOLO_LAMPS = ((True, False), (False, True))
+DEFAULT_BRIGHTNESS = 50
 INPUT_EVENT = struct.Struct("@llHHi")
 EV_KEY, KEY_CAMERA = 1, 212
 NAVY = "#091831"
@@ -41,8 +46,9 @@ MUTED_BLUE = "#a9c5e8"
 GREEN = "#9ce343"
 RED = "#ff666e"
 SAVE_NOTICE_SECONDS = 3
+RESIZE_SETTLE_SECONDS = 0.12
 PROGRAM_NAME = "Микроскоп QX3"
-VERSION = "1.2.0"
+VERSION = "1.2.2"
 REPOSITORY_NAME = "qx3-microscope"
 REPOSITORY = "ToxaSM/qx3-microscope"
 PROJECT_URL = f"https://github.com/{REPOSITORY}"
@@ -50,6 +56,9 @@ APP_ICON = Path(__file__).resolve().with_name("qx3-icon.png")
 WINDOWS = os.name == "nt"
 NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WINDOW_PATTERN = re.compile(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)")
+LOGGER = logging.getLogger("qx3")
+LOG_FILENAME = "qx3.log"
+LOG_BACKUPS = 2
 
 
 def settings_path():
@@ -58,6 +67,56 @@ def settings_path():
         folder = os.environ.get("LOCALAPPDATA") if WINDOWS else None
         location = Path(folder) if folder else Path.home() / ".config"
     return location / "qx3-camera" / "settings.json"
+
+
+def logs_directory():
+    location = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not location.is_absolute():
+        windows_state = os.environ.get("LOCALAPPDATA") if WINDOWS else None
+        location = Path(windows_state) if windows_state else Path.home() / ".local" / "state"
+    return location / "qx3-camera" / "logs"
+
+
+def start_logging():
+    directory = logs_directory()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            directory / LOG_FILENAME, maxBytes=512 * 1024, backupCount=LOG_BACKUPS, encoding="utf-8",
+        )
+    except OSError as error:
+        return f"Не удалось открыть журнал: {error}"
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.addHandler(handler)
+    LOGGER.propagate = False
+    LOGGER.info("Started %s on %s", VERSION, sys.platform)
+    return ""
+
+
+def export_logs(destination):
+    directory = logs_directory()
+    candidates = [directory / LOG_FILENAME]
+    candidates.extend(directory / f"{LOG_FILENAME}.{index}" for index in range(1, LOG_BACKUPS + 1))
+    logs = [file for file in candidates if file.is_file()]
+    if not logs:
+        raise FileNotFoundError("Нет записей для экспорта.")
+    descriptor, temporary_name = tempfile.mkstemp(dir=Path(destination).parent, suffix=".zip")
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        with ZipFile(temporary, "w", ZIP_DEFLATED) as archive:
+            for file in logs:
+                try:
+                    archive.write(file, file.name)
+                except FileNotFoundError:
+                    # A rotation can replace a backup while an archive is being written.
+                    continue
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def read_settings(path):
@@ -168,14 +227,17 @@ def picture_folder():
 
 def smoothed_photo(root, image, size):
     buffer = io.BytesIO()
-    image.resize((size, size), Image.Resampling.LANCZOS).save(buffer, format="PNG")
+    dimensions = (size, size) if isinstance(size, int) else size
+    image.resize(dimensions, Image.Resampling.LANCZOS).save(buffer, format="PNG")
     return tk.PhotoImage(master=root, data=buffer.getvalue(), format="PNG")
 
 
 def rounded_image(root, color, size=28, radius=12, outline=None, matte=None):
     scale = 4
-    bounds = (0, 0, size * scale - 1, size * scale - 1)
-    image = Image.new("RGBA", (size * scale, size * scale))
+    width, height = (size, size) if isinstance(size, int) else size
+    dimensions = (width * scale, height * scale)
+    bounds = (0, 0, dimensions[0] - 1, dimensions[1] - 1)
+    image = Image.new("RGBA", dimensions)
     ImageDraw.Draw(image).rounded_rectangle(
         bounds, radius=radius * scale, fill=color, outline=outline, width=2 * scale,
     )
@@ -240,19 +302,23 @@ def action_icon(root, action, color, size=30, lit=False):
 
 
 class Microscope:
-    def __init__(self, root):
+    def __init__(self, root, logging_error=""):
         self.root = root
         self.settings_file = settings_path()
         self.settings = read_settings(self.settings_file)
         self.normal_geometry = self.settings["geometry"]
         self.settings_window = None
+        self.diagnostic_trace = None
         self.update_status = tk.StringVar(root)
+        self.diagnostic_status = tk.StringVar(root, logging_error)
         self.update_events = queue.SimpleQueue()
         self.update_in_progress = False
         self.device = None
         self.process = None
         self.capture_errors = None
         self.shutter = None
+        self.windows_capture = None
+        self.windows_events = queue.SimpleQueue()
         self.connection_events = queue.SimpleQueue()
         self.notice_timer = None
         self.save_popup = None
@@ -261,11 +327,20 @@ class Microscope:
         self.display_photo = tk.PhotoImage(master=root)
         self.last_frame = None
         self.preview_needs_update = False
+        self.preview_size = (0, 0)
+        self.resize_deadline = 0
+        self.rendered_frame = None
+        self.rendered_size = None
         self.fit_window = tk.BooleanVar(
             root, self.settings["remember_window"] and self.settings["fit_window"],
         )
         self.lamps = [tk.BooleanVar(root) for _ in LAMPS]
         self.lamp_state = (False, False)
+        self.brightness_levels = {mode: DEFAULT_BRIGHTNESS for mode in (*SOLO_LAMPS, (True, True))}
+        self.brightness_applied = DEFAULT_BRIGHTNESS
+        self.brightness_timer = None
+        self.brightness_values = [tk.DoubleVar(root, DEFAULT_BRIGHTNESS) for _ in LAMPS]
+        self.brightness_text = [tk.StringVar(root) for _ in LAMPS]
         self.status = tk.StringVar(root)
         self.shutter_status = tk.StringVar(root)
         self.capture_error = tk.StringVar(root)
@@ -282,6 +357,7 @@ class Microscope:
             except (OSError, tk.TclError):
                 pass
         root.protocol("WM_DELETE_WINDOW", self.close)
+        root.report_callback_exception = self.report_callback_exception
         self.configure_styles()
         panel = ttk.Frame(root, padding=(18, 14), style="QX3.TFrame")
         panel.pack(fill="both", expand=True)
@@ -325,7 +401,7 @@ class Microscope:
                                  borderwidth=0, highlightthickness=0, takefocus=True)
         self.preview.pack(fill="both", expand=True)
         self.preview_image = self.preview.create_image(0, 0)
-        self.preview.bind("<Configure>", self.invalidate_preview)
+        self.preview.bind("<Configure>", self.resize_preview)
         self.preview.bind("<Map>", self.invalidate_preview)
 
         self.lamp_icons = tuple(
@@ -365,6 +441,21 @@ class Microscope:
         for index, button in enumerate(self.lamp_buttons):
             controls.columnconfigure(index, weight=1, uniform="lamps")
             button.grid(row=0, column=index, sticky="ew", padx=(0, 4) if index == 0 else (4, 0))
+        self.brightness_sliders = []
+        for lamp_index, column in enumerate((1, 0)):
+            slider_panel = ttk.Frame(controls, style="QX3.TFrame")
+            slider_panel.grid(row=1, column=column, sticky="ew", pady=(5, 0),
+                              padx=(4, 0) if column else (0, 4))
+            ttk.Label(slider_panel, textvariable=self.brightness_text[lamp_index],
+                      style="Brightness.TLabel").pack(anchor="w", padx=8)
+            slider = ttk.Scale(
+                slider_panel, from_=0, to=100, orient="horizontal",
+                variable=self.brightness_values[lamp_index], style="Brightness.Horizontal.TScale",
+                command=lambda value, index=lamp_index: self.brightness_changed(index, value),
+            )
+            slider.pack(fill="x", padx=8, pady=(2, 0))
+            self.brightness_sliders.append(slider)
+        self.refresh_brightness_sliders(adjustable=False)
         self.save_button = ttk.Button(
             panel, text="Сделать снимок", image=self.capture_icon, compound="left",
             command=self.save, style="Capture.TButton",
@@ -398,6 +489,13 @@ class Microscope:
                         font=("DejaVu Sans", 10, "bold"))
         style.configure("Error.TLabel", background="#45263e", foreground="#ffe0e4",
                         font=("DejaVu Sans", 10))
+        style.configure("Brightness.TLabel", background=NAVY, foreground=MUTED_BLUE,
+                        font=("DejaVu Sans", 9))
+        style.configure("Brightness.Horizontal.TScale", troughcolor="#193458",
+                        background="#28619f", bordercolor=NAVY, lightcolor="#28619f",
+                        darkcolor="#28619f")
+        style.map("Brightness.Horizontal.TScale",
+                  background=[("disabled", "#314358"), ("active", GREEN)])
         style.configure("SettingsTitle.TLabel", background=SETTINGS_PANEL, foreground=WHITE,
                         font=("DejaVu Sans", 12, "bold"))
         style.configure("SettingsText.TLabel", background=SETTINGS_PANEL, foreground=MUTED_BLUE,
@@ -422,17 +520,22 @@ class Microscope:
             ("SettingsSave.TButton", 12, (10, 8), "#122e19", NAVY,
              (GREEN, "#b7f46c", "#8dcc38", "#446336")),
         ):
+            # ttk tiles the centre and edges instead of scaling them. A wide source tile
+            # avoids thousands of small GDI draws when the window is resized on Windows.
+            tile_size = (512, 96) if name not in ("Gear.TButton", "Retry.TButton") else 28
             base, hover, pressed, disabled = [
-                rounded_image(self.root, color, matte=matte) for color in colors
+                rounded_image(self.root, color, size=tile_size, matte=matte) for color in colors
             ]
-            focused = rounded_image(self.root, colors[0], outline="#eef7ff", matte=matte)
-            focused_selected = rounded_image(self.root, colors[2], outline="#eef7ff", matte=matte)
+            focused = rounded_image(self.root, colors[0], size=tile_size, outline="#eef7ff", matte=matte)
+            focused_selected = rounded_image(
+                self.root, colors[2], size=tile_size, outline="#eef7ff", matte=matte,
+            )
             self.button_tiles.extend((base, hover, pressed, disabled, focused, focused_selected))
             tile = name + ".tile"
             style.element_create(tile, "image", base, ("disabled", disabled),
                                  ("pressed", pressed), ("focus", "selected", focused_selected),
                                  ("focus", focused), ("selected", pressed),
-                                 ("active", hover), border=12, sticky="nsew")
+                                 ("active", hover), border=12, width=28, height=28, sticky="nsew")
             style.layout(name, [(tile, {"sticky": "nsew", "children": [
                 ("Button.padding", {"sticky": "nsew", "children": [
                     ("Button.label", {"sticky": "nsew"}),
@@ -451,6 +554,7 @@ class Microscope:
             self.connect_button.pack_forget()
 
     def show_disconnected(self, message):
+        LOGGER.warning("Camera disconnected: %s", message)
         self.show_connection(False)
         self.connect_button.pack(side="right", before=self.connection_label, padx=(8, 0))
         self.status.set(message)
@@ -508,7 +612,7 @@ class Microscope:
             dialog.iconphoto(False, *self.window_icons)
         dialog.protocol("WM_DELETE_WINDOW", self.close_settings)
         dialog.bind("<Escape>", lambda _event: self.close_settings())
-        dialog.minsize(520, 390)
+        dialog.minsize(520, 460)
 
         panel = ttk.Frame(dialog, padding=16, style="QX3.TFrame")
         panel.pack(fill="both", expand=True)
@@ -561,11 +665,56 @@ class Microscope:
         self.update_status.set("")
         ttk.Label(github_panel, textvariable=self.update_status, wraplength=455,
                   style="SettingsText.TLabel").pack(anchor="w", pady=(5, 0))
-        ttk.Button(panel, text="Сохранить", command=lambda: self.save_preferences(remember.get()),
-                   style="SettingsSave.TButton").pack(fill="x")
+
+        diagnostic_panel = tk.Frame(panel, background=SETTINGS_PANEL, padx=12, pady=10)
+        diagnostic_panel.pack(fill="x", pady=(0, 10))
+        ttk.Label(diagnostic_panel, text="Диагностика", style="SettingsTitle.TLabel").pack(
+            side="left", padx=(0, 8),
+        )
+        ttk.Button(diagnostic_panel, text="Скачать журнал", command=self.download_logs,
+                   style="SettingsAction.TButton").pack(side="right")
+        diagnostic_notice = ttk.Label(panel, textvariable=self.diagnostic_status, wraplength=455,
+                                      style="QX3.TLabel")
+        save = ttk.Button(panel, text="Сохранить", command=lambda: self.save_preferences(remember.get()),
+                          style="SettingsSave.TButton")
+        save.pack(fill="x")
+        self.diagnostic_trace = self.diagnostic_status.trace_add(
+            "write", lambda *_args: self.toggle_diagnostic_notice(diagnostic_notice, save),
+        )
+        self.toggle_diagnostic_notice(diagnostic_notice, save)
+
+    def toggle_diagnostic_notice(self, label, save_button):
+        if self.diagnostic_status.get():
+            label.pack(before=save_button, anchor="w", pady=(0, 8))
+        else:
+            label.pack_forget()
+
+    def download_logs(self):
+        destination = filedialog.asksaveasfilename(
+            parent=self.settings_window, title="Скачать журнал",
+            defaultextension=".zip", initialfile=datetime.now().strftime("qx3-журнал-%Y%m%d-%H%M.zip"),
+            filetypes=[("Архив ZIP", "*.zip")],
+        )
+        if not destination:
+            return
+        try:
+            export_logs(destination)
+        except OSError as error:
+            LOGGER.warning("Log export failed: %s", error)
+            self.diagnostic_status.set(f"Не удалось сохранить журнал: {error}")
+        else:
+            LOGGER.info("Exported diagnostic log archive")
+            self.diagnostic_status.set(f"Журнал сохранён: {destination}")
+
+    def report_callback_exception(self, kind, error, traceback):
+        LOGGER.error("Interface callback failed", exc_info=(kind, error, traceback))
+        self.status.set("Ошибка интерфейса. Подробности в журнале программы.")
 
     def close_settings(self):
         if self.settings_window is not None:
+            if self.diagnostic_trace is not None:
+                self.diagnostic_status.trace_remove("write", self.diagnostic_trace)
+                self.diagnostic_trace = None
             self.settings_window.destroy()
             self.settings_window = None
 
@@ -573,8 +722,10 @@ class Microscope:
         try:
             self.persist_settings(remember)
         except OSError as error:
+            LOGGER.warning("Could not save preferences: %s", error)
             self.update_status.set(f"Не удалось сохранить настройки: {error}")
             return
+        LOGGER.info("Remember window state: %s", remember)
         self.close_settings()
 
     def open_link(self, url):
@@ -628,6 +779,10 @@ class Microscope:
                 self.update_banner.pack_forget()
         if self.settings_window is not None:
             self.update_status.set(message)
+        if error:
+            LOGGER.warning("Release check failed: %s", error)
+        else:
+            LOGGER.info("Latest release: %s", ".".join(map(str, release)))
 
     def update_message(self, label, message):
         if message.get():
@@ -640,30 +795,68 @@ class Microscope:
             self.messages.pack_forget()
 
     def connect(self):
+        LOGGER.info("Connecting to QX3 using %s", "Windows USB/IP" if WINDOWS else "V4L2")
+        self.cancel_brightness()
         self.show_connection(False)
         self.connect_button.pack_forget()
         self.connection_label.configure(text="Подключение…")
         self.status.set("")
         self.last_frame = None
+        self.rendered_frame = None
         self.preview.itemconfigure(self.preview_image, image="")
         self.save_button.state(["disabled"])
         for button in self.lamp_buttons:
             button.state(["disabled"])
+        self.refresh_brightness_sliders(adjustable=False)
         if WINDOWS:
-            threading.Thread(target=self.probe_connection, daemon=True).start()
+            self.connect_windows()
         else:
             self.probe_connection()
             self.finish_connection()
 
+    def connect_windows(self):
+        try:
+            from qx3_windows import Capture
+        except ImportError:
+            self.show_disconnected("Этот выпуск предназначен для МОС 12.")
+            return
+        self.frames = deque(maxlen=1)
+        self.windows_events = queue.SimpleQueue()
+        self.lamp_state = (False, False)
+        self.brightness_applied = DEFAULT_BRIGHTNESS
+        for lamp in self.lamps:
+            lamp.set(False)
+        self.windows_capture = Capture(self.frames, self.windows_events)
+
+    def handle_windows_events(self):
+        while True:
+            try:
+                event, value = self.windows_events.get_nowait()
+            except queue.Empty:
+                return
+            if event == "error":
+                self.capture_failed(value)
+                return
+            if event == "lights":
+                self.lamp_state, self.brightness_applied = value
+                LOGGER.info("Lights: lower=%s upper=%s", *self.lamp_state)
+                self.status.set("")
+                for button in self.lamp_buttons:
+                    button.state(["!disabled"])
+                self.refresh_brightness_sliders()
+            elif event == "brightness":
+                self.brightness_applied = value
+                LOGGER.info("Camera brightness: %s", value)
+            elif event == "shot" and self.save_button.instate(["!disabled"]):
+                self.save()
+
     def probe_connection(self):
         try:
-            if WINDOWS:
-                raise RuntimeError("Эта версия захватывает видео с QX3 на МОС 12. Поддержка камеры в Windows разрабатывается.")
             for program in ("v4l2-ctl", "ffmpeg"):
                 if not shutil.which(program):
                     raise RuntimeError(f"В системе отсутствует {program}.")
             device = find_qx3()
-            lamp_values = v4l2(device, "--get-ctrl=" + ",".join(LAMPS))
+            lamp_values = v4l2(device, "--get-ctrl=" + ",".join((*LAMPS, "brightness")))
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             self.connection_events.put((None, "", str(error)))
         else:
@@ -678,10 +871,15 @@ class Microscope:
             self.show_disconnected(error)
             return
         self.device = device
+        LOGGER.info("Using video device %s", device)
         try:
             self.lamp_state = tuple(
                 bool(re.search(rf"^{name}: 1$", lamp_values, re.MULTILINE)) for name in LAMPS
             )
+            brightness = re.search(r"^brightness: (\d+)$", lamp_values, re.MULTILINE)
+            self.brightness_applied = int(brightness[1]) if brightness else DEFAULT_BRIGHTNESS
+            if any(self.lamp_state):
+                self.brightness_levels[self.lamp_state] = self.brightness_applied
             for lamp, enabled in zip(self.lamps, self.lamp_state):
                 lamp.set(enabled)
             self.frames = deque(maxlen=1)
@@ -715,8 +913,10 @@ class Microscope:
                 self.shutter_status.set("")
                 return
         except OSError as error:
+            LOGGER.warning("Camera button is not available: %s", error)
             self.shutter_status.set(f"Кнопка микроскопа недоступна: {error.strerror}")
             return
+        LOGGER.warning("QX3 button input device not found")
         self.shutter_status.set("Устройство кнопки микроскопа не найдено.")
 
     def read_shutter(self, descriptor, _mask):
@@ -744,6 +944,17 @@ class Microscope:
     def invalidate_preview(self, _event=None):
         self.preview_needs_update = True
 
+    def resize_preview(self, event):
+        size = (event.width, event.height)
+        if size == self.preview_size:
+            return
+        self.preview_size = size
+        self.resize_deadline = time.monotonic() + RESIZE_SETTLE_SECONDS
+        self.preview.coords(self.preview_image, event.width // 2, event.height // 2)
+        self.preview.coords(self.fit_background, event.width - 27, 27)
+        self.preview.coords(self.fit_icon, event.width - 27, 27)
+        self.invalidate_preview()
+
     def highlight_fit(self, highlighted):
         self.fit_highlight = highlighted
         self.preview.configure(cursor="hand2" if highlighted else "")
@@ -762,18 +973,22 @@ class Microscope:
         return "break"
 
     def render_preview(self):
-        self.preview_needs_update = False
-        if not self.preview.winfo_viewable():
+        if self.resize_deadline > time.monotonic() or not self.preview.winfo_viewable():
             return
-        width, height = self.preview.winfo_width(), self.preview.winfo_height()
-        self.preview.coords(self.preview_image, width // 2, height // 2)
-        self.preview.coords(self.fit_background, width - 27, 27)
-        self.preview.coords(self.fit_icon, width - 27, 27)
+        self.preview_needs_update = False
+        width, height = self.preview_size
+        resized_view = self.resize_deadline != 0
+        self.resize_deadline = 0
         if self.last_frame is None:
             return
         scale = min(width / WIDTH, height / HEIGHT)
-        if scale != 1 and (self.fit_window.get() or scale < 1):
-            size = max(1, round(WIDTH * scale)), max(1, round(HEIGHT * scale))
+        size = (max(1, round(WIDTH * scale)), max(1, round(HEIGHT * scale))) if (
+            self.fit_window.get() or scale < 1
+        ) else (WIDTH, HEIGHT)
+        if self.last_frame is self.rendered_frame and size == self.rendered_size:
+            return
+        started = time.monotonic()
+        if size != (WIDTH, HEIGHT):
             frame = Image.frombytes("RGB", (WIDTH, HEIGHT), self.last_frame)
             resized = frame.resize(size, Image.Resampling.BILINEAR)
             header = f"P6\n{size[0]} {size[1]}\n255\n".encode("ascii")
@@ -781,50 +996,116 @@ class Microscope:
         else:
             self.display_photo.configure(data=PPM_HEADER + self.last_frame, format="PPM")
         self.preview.itemconfigure(self.preview_image, image=self.display_photo)
+        self.rendered_frame = self.last_frame
+        self.rendered_size = size
+        if resized_view:
+            LOGGER.info("Preview %sx%s, video %sx%s rendered in %.1f ms",
+                        width, height, *size, (time.monotonic() - started) * 1000)
 
     def update_preview(self):
         self.show_update_result()
         if WINDOWS:
-            self.finish_connection()
+            self.handle_windows_events()
         if self.process is not None and self.process.poll() is not None:
             self.capture_errors.seek(0)
             error = self.capture_errors.read(4096).decode(errors="replace").strip()
-            self.stop_capture()
-            if "Device or resource busy" in error:
-                error = "Микроскоп занят. Закройте другую программу, использующую его, и повторите подключение."
-            elif "No such device" in error:
-                error = "Микроскоп отключился. Проверьте USB и нажмите значок подключения."
-            self.last_frame = None
-            self.preview.itemconfigure(self.preview_image, image="")
-            self.show_disconnected(error or "Видеопоток остановлен. Проверьте подключение микроскопа.")
-            self.save_button.state(["disabled"])
-            for button in self.lamp_buttons:
-                button.state(["disabled"])
-        if self.process is not None and self.frames:
+            self.capture_failed(error)
+        if (self.process is not None or self.windows_capture is not None) and self.frames:
             self.last_frame = self.frames.pop()
             self.invalidate_preview()
             if self.save_button.instate(["disabled"]):
                 self.save_button.state(["!disabled"])
                 for button in self.lamp_buttons:
                     button.state(["!disabled"])
+                self.refresh_brightness_sliders()
                 self.show_connection(True)
                 self.status.set("")
+                LOGGER.info("Received first camera frame")
         if self.preview_needs_update:
             self.render_preview()
         self.preview_timer = self.root.after(40, self.update_preview)
 
+    def capture_failed(self, error):
+        self.stop_capture()
+        if "Device or resource busy" in error:
+            error = "Микроскоп занят. Закройте другую программу, использующую его, и повторите подключение."
+        elif "No such device" in error:
+            error = "Микроскоп отключился. Проверьте USB и нажмите значок подключения."
+        self.last_frame = None
+        self.preview.itemconfigure(self.preview_image, image="")
+        self.show_disconnected(error or "Видеопоток остановлен. Проверьте подключение микроскопа.")
+        self.save_button.state(["disabled"])
+        for button, lamp, enabled in zip(self.lamp_buttons[::-1], self.lamps, self.lamp_state):
+            button.state(["disabled"])
+            lamp.set(enabled)
+        self.refresh_brightness_sliders(adjustable=False)
+
     def set_lamps(self):
+        self.cancel_brightness()
         requested = tuple(lamp.get() for lamp in self.lamps)
+        brightness = self.brightness_levels.get(requested, self.brightness_applied)
+        if self.windows_capture is not None:
+            for button in self.lamp_buttons:
+                button.state(["disabled"])
+            self.refresh_brightness_sliders(adjustable=False)
+            self.windows_capture.set_lights(*requested, brightness)
+            return
         settings = ",".join(f"{name}={int(enabled)}" for name, enabled in zip(LAMPS, requested))
         try:
-            v4l2(self.device, "--set-ctrl=" + settings)
+            v4l2(self.device, f"--set-ctrl={settings},brightness={brightness}")
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            LOGGER.warning("Could not change light settings: %s", error)
             for lamp, enabled in zip(self.lamps, self.lamp_state):
                 lamp.set(enabled)
             self.status.set(f"Подсветка: {error}")
         else:
             self.lamp_state = requested
+            self.brightness_applied = brightness
             self.status.set("")
+            LOGGER.info("Lights: lower=%s upper=%s", *requested)
+        self.refresh_brightness_sliders()
+
+    def refresh_brightness_sliders(self, adjustable=True):
+        for index, enabled in enumerate(self.lamp_state):
+            mode = self.lamp_state if enabled else SOLO_LAMPS[index]
+            brightness = self.brightness_levels[mode]
+            self.brightness_values[index].set(brightness)
+            self.brightness_text[index].set(f"Яркость изображения · {brightness}%")
+            self.brightness_sliders[index].state(["!disabled" if adjustable and enabled else "disabled"])
+
+    def brightness_changed(self, index, value):
+        if not self.lamp_state[index] or self.brightness_sliders[index].instate(["disabled"]):
+            return
+        brightness = round(float(value))
+        self.brightness_levels[self.lamp_state] = brightness
+        self.refresh_brightness_sliders()
+        self.cancel_brightness()
+        self.brightness_timer = self.root.after(120, self.apply_brightness)
+
+    def cancel_brightness(self):
+        if self.brightness_timer is not None:
+            self.root.after_cancel(self.brightness_timer)
+            self.brightness_timer = None
+
+    def apply_brightness(self):
+        self.brightness_timer = None
+        brightness = self.brightness_levels.get(self.lamp_state, self.brightness_applied)
+        if brightness == self.brightness_applied:
+            return
+        if self.windows_capture is not None:
+            self.windows_capture.set_brightness(brightness)
+            return
+        try:
+            v4l2(self.device, f"--set-ctrl=brightness={brightness}")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            LOGGER.warning("Could not change camera brightness: %s", error)
+            self.status.set(f"Яркость: {error}")
+            self.brightness_levels[self.lamp_state] = self.brightness_applied
+            self.refresh_brightness_sliders()
+        else:
+            self.brightness_applied = brightness
+            self.status.set("")
+            LOGGER.info("Camera brightness: %s", brightness)
 
     def save(self):
         if self.last_frame is None:
@@ -846,8 +1127,10 @@ class Microscope:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
         except OSError as error:
+            LOGGER.warning("Could not save PNG: %s", error)
             self.capture_error.set(f"Снимок не сохранён: {error}")
         else:
+            LOGGER.info("Saved PNG snapshot")
             self.capture_error.set("")
             self.show_save_notice(destination)
 
@@ -913,7 +1196,11 @@ class Microscope:
             self.save_popup = None
 
     def stop_capture(self):
+        self.cancel_brightness()
         self.disconnect_shutter()
+        if self.windows_capture is not None:
+            self.windows_capture.stop()
+            self.windows_capture = None
         if self.process is not None:
             self.stop_process(self.process)
             self.process = None
@@ -939,13 +1226,19 @@ class Microscope:
             try:
                 self.persist_settings(True)
             except OSError as error:
-                print(f"Не удалось сохранить положение окна: {error}", file=sys.stderr)
+                LOGGER.warning("Could not save window position: %s", error)
         self.close_save_notice()
         self.stop_capture()
+        LOGGER.info("Closed application")
         self.root.destroy()
 
 
 if __name__ == "__main__":
-    window = tk.Tk(className="QX3Camera")
-    Microscope(window)
-    window.mainloop()
+    logging_error = start_logging()
+    try:
+        window = tk.Tk(className="QX3Camera")
+        Microscope(window, logging_error)
+        window.mainloop()
+    except Exception:
+        LOGGER.exception("Application startup or main loop failed")
+        raise
